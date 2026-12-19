@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using PlanningAlgorithms.Core;
 using PlanningDES;
 using UltraDES;
@@ -25,6 +26,11 @@ public static partial class Algorithms
 /// <summary>Heuristically minimizes makespan by comparing paths with equivalent event clocks.</summary>
 public sealed class HmmAlgorithm : IPlanningAlgorithm
 {
+    // HMM compares elapsed times only after the remaining clocks agree, even on a hash collision.
+    internal static readonly IEqualityComparer<Scheduler> ClockComparer = EqualityComparer<Scheduler>.Create(
+        (left, right) => left is null ? right is null : left.ClocksEqual(right),
+        clocks => clocks.GetClockHash());
+
     /// <inheritdoc/>
     public string Name => nameof(Algorithms.HMM);
 
@@ -32,11 +38,8 @@ public sealed class HmmAlgorithm : IPlanningAlgorithm
     public string Description => "Heuristically minimizes makespan by comparing paths with equivalent event clocks.";
 
     /// <inheritdoc/>
-    public PlanningResult Solve(ISchedulingProblem problem, PlanningOptions? options = null)
-    {
-        var (restriction, depth) = PlanningHelper.ResolveBatch(problem, options);
-        return Solve(problem, restriction, depth, options);
-    }
+    public PlanningResult Solve(ISchedulingProblem problem, PlanningOptions? options = null) =>
+        ClassicSearch.Solve(ClassicMethod.HMM, problem, options ?? new());
 
     /// <summary>Plans and validates an explicit order in place of the batch specified in the options.</summary>
     public PlanningResult Solve(ISchedulingProblem problem, Restriction restriction, int depth,

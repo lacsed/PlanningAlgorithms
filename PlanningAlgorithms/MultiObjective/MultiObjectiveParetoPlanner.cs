@@ -26,19 +26,27 @@ public sealed record ParetoFrontResult(IReadOnlyList<ParetoSolution> ParetoFront
     double Hypervolume, double ElapsedMilliseconds, long NodesExplored);
 
 /// <summary>Bi-objective timed supervisor search for makespan and energy (LACSED, DEDS 2023).</summary>
-/// <remarks>Search uses nominal clocks. Bounded prefix pruning is heuristic; the final dominance
-/// test is exact over the schedules found, using the requested replay models.</remarks>
+/// <remarks>Prefix dominance requires identical continuations under nominal timing. The label cap
+/// and optional epsilon compression are approximations; replayed outcomes are compared exactly.</remarks>
 public sealed class MultiObjectiveParetoPlanner : IPlanningAlgorithm
 {
-    /// <summary>Configures the label bound and optional scalarized searches.</summary>
-    public MultiObjectiveParetoPlanner(int maxLabelsPerState = 16, int weightedSumSweeps = 0)
+    /// <summary>Preserves the original two-argument constructor for compiled callers.</summary>
+    public MultiObjectiveParetoPlanner(int maxLabelsPerState, int weightedSumSweeps)
+        : this(maxLabelsPerState, weightedSumSweeps, 0.0) { }
+
+    /// <summary>Configures the label bound, optional scalarized searches and relative tolerance.</summary>
+    public MultiObjectiveParetoPlanner(int maxLabelsPerState = 512, int weightedSumSweeps = 0, double epsilon = 0.0)
     {
         MaxLabelsPerState = maxLabelsPerState;
         WeightedSumSweeps = weightedSumSweeps;
+        Epsilon = epsilon;
     }
 
-    /// <summary>Maximum number of prefixes expanded per state at each depth. Defaults to 16.</summary>
+    /// <summary>Maximum prefixes expanded per supervisor state per depth. Use int.MaxValue to disable trimming.</summary>
     public int MaxLabelsPerState { get; init; }
+
+    /// <summary>Relative tolerance for merging trade-offs within one configuration. Zero is exact.</summary>
+    public double Epsilon { get; init; }
 
     /// <summary>Additional searches with equally spaced makespan weights from zero to one.
     /// Zero disables sweeps; one uses equal weights.</summary>
@@ -74,6 +82,7 @@ public sealed class MultiObjectiveParetoPlanner : IPlanningAlgorithm
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxLabelsPerState);
         ArgumentOutOfRangeException.ThrowIfNegative(WeightedSumSweeps);
+        if (!double.IsFinite(Epsilon) || Epsilon < 0) throw new ArgumentOutOfRangeException(nameof(Epsilon));
         options ??= new();
         var (order, depth) = PlanningHelper.ResolveBatch(problem, options);
         var timer = Stopwatch.StartNew();
@@ -81,6 +90,11 @@ public sealed class MultiObjectiveParetoPlanner : IPlanningAlgorithm
         var initial = problem.InitialScheduler;
         energyProfile ??= options.EnergyProfile ?? (problem as IEnergyAwareProblem)?.EnergyProfile;
         var resources = new ResourceIndex(initial, (problem as IResourceMappedProblem)?.ResourceMap);
+        // A setup ending in a controllable decision can continue drawing power while it waits
+        // for another component. Allow it to start later, at a completion, even in the priority
+        // search. Ordinary starts still take precedence over uncontrollable completions.
+        var deferrable = initial.TimeTable.Where(row => energyProfile is not null &&
+            row.Value.Any(rule => rule.end.IsControllable)).Select(row => row.Key).ToHashSet();
         long nodes = 0;
 
         List<Label> Search(double? alpha)
@@ -91,7 +105,7 @@ public sealed class MultiObjectiveParetoPlanner : IPlanningAlgorithm
             };
             for (int step = 0; step < depth && layer.Count > 0; step++)
             {
-                var next = new Dictionary<AbstractState, List<Label>>();
+                var next = new Dictionary<AbstractState, Dictionary<Continuation, List<Label>>>();
                 foreach (var (state, labels) in layer)
                 {
                     if (options.MaxTimeMs is int limit && timer.ElapsedMilliseconds >= limit)
@@ -101,33 +115,28 @@ public sealed class MultiObjectiveParetoPlanner : IPlanningAlgorithm
                     foreach (var label in labels)
                     {
                         nodes++;
-                        var enabled = label.Clocks.Enabled.Where(e => outgoing.ContainsKey(e) &&
-                            (!e.IsControllable || label.Remaining.CanFire(e))).ToArray();
-                        bool startsOnly = options.ControllableFirst && enabled.Any(e => e.IsControllable);
+                        bool startsOnly = options.ControllableFirst && outgoing.Keys.Any(e => e.IsControllable &&
+                            !deferrable.Contains(e) && label.Remaining.CanFire(e) && label.Clocks.IsEnabled(e));
 
-                        foreach (var e in enabled)
+                        foreach (var (e, destination) in outgoing)
                         {
-                            if (startsOnly && !e.IsControllable) continue;
-                            var destination = outgoing[e];
+                            if (e.IsControllable ? !label.Remaining.CanFire(e) : startsOnly) continue;
+                            if (!label.Clocks.IsEnabled(e)) continue;
                             var remaining = e.IsControllable ? label.Remaining.Update(e) : label.Remaining;
                             if (step == depth - 1 && (!destination.Equals(problem.TargetState) || !remaining.IsEmpty))
                                 continue;
 
                             double cost = energyProfile?.ComputeStepEnergy(e, label.Clocks[e], tasks,
                                 label.Open.Select(op => op.Resource).Distinct()) ?? 0;
-                            var candidate = new Label(label.Clocks.Update(e), remaining, label.Path.Push(e),
-                                resources.Fire(label.Open, e), label.Energy + cost);
-                            if (!next.TryGetValue(destination, out var group)) next[destination] = group = [];
-                            // A scalarized pass needs the full incoming range for normalization.
-                            // It expands only the winning label at the next depth.
-                            Insert(group, candidate, alpha is null ? MaxLabelsPerState : int.MaxValue);
+                            var key = new Continuation(label.Clocks.Update(e), remaining,
+                                energyProfile is null ? label.Open : resources.Fire(label.Open, e));
+                            if (!next.TryGetValue(destination, out var groups)) next[destination] = groups = [];
+                            if (!groups.TryGetValue(key, out var front)) groups[key] = front = [];
+                            Insert(front, new(key.Clocks, remaining, label.Path.Push(e), key.Open, label.Energy + cost));
                         }
                     }
                 }
-                if (alpha is double weight)
-                    foreach (var group in next.Values)
-                        if (group.Count > 1) SelectWeighted(group, weight);
-                layer = next;
+                layer = next.ToDictionary(pair => pair.Key, pair => SelectLayer(pair.Value.Values, alpha));
             }
             return layer.GetValueOrDefault(problem.TargetState) ?? [];
         }
@@ -166,42 +175,73 @@ public sealed class MultiObjectiveParetoPlanner : IPlanningAlgorithm
         return Summarize(solutions, timer.Elapsed.TotalMilliseconds, nodes);
     }
 
+    // The outer dictionary fixes the supervisor state. Open operations additionally guard against
+    // resource maps where the clocks alone do not identify which resources are drawing power.
+    private readonly record struct Continuation(Scheduler Clocks, Restriction Remaining, List<Operation> Open)
+    {
+        public bool Equals(Continuation other) => Clocks.ClocksEqual(other.Clocks) &&
+            Remaining.Counts.Count == other.Remaining.Counts.Count &&
+            Remaining.Counts.All(p => other.Remaining.Counts.TryGetValue(p.Key, out var n) && n == p.Value) &&
+            Open.SequenceEqual(other.Open);
+
+        public override int GetHashCode()
+        {
+            int counts = 0;
+            foreach (var (e, n) in Remaining.Counts) counts ^= HashCode.Combine(e, n);
+            return HashCode.Combine(Clocks.GetClockHash(), counts, Open.Count);
+        }
+    }
+
     private sealed record Label(Scheduler Clocks, Restriction Remaining, ImmutableStack<AbstractEvent> Path,
         List<Operation> Open, double Energy)
     {
         internal float Time => Clocks.ElapsedTime;
-
-        internal bool Dominates(Label other) => Time <= other.Time && Energy <= other.Energy &&
-            (Time < other.Time || Energy < other.Energy);
     }
 
-    private static void Insert(List<Label> group, Label candidate, int limit)
+    // For a fixed continuation, every suffix adds the same time and energy. Keep this staircase
+    // strictly increasing in time and strictly decreasing in energy, including only one copy of ties.
+    private static void Insert(List<Label> front, Label candidate)
     {
-        foreach (var current in group)
-        {
-            if (current.Dominates(candidate)) return;
-            // A tie in objective space can still have different enabled continuations.
-            if (current.Time == candidate.Time && current.Energy == candidate.Energy &&
-                current.Remaining.Counts.All(p => candidate.Remaining[p.Key] == p.Value) &&
-                current.Clocks.ActiveClocks.Count == candidate.Clocks.ActiveClocks.Count &&
-                current.Clocks.ActiveClocks.All(p => candidate.Clocks[p.Key] == p.Value) &&
-                current.Open.SequenceEqual(candidate.Open)) return;
-        }
-        group.RemoveAll(candidate.Dominates);
-        group.Add(candidate);
-        if (group.Count <= limit) return;
+        int index = 0;
+        while (index < front.Count && front[index].Time < candidate.Time) index++;
+        if (index > 0 && front[index - 1].Energy <= candidate.Energy) return;
+        if (index < front.Count && front[index].Time == candidate.Time && front[index].Energy <= candidate.Energy)
+            return;
 
-        // Protect the extremes and discard the least isolated point in normalized objective space.
-        group.Sort((a, b) => a.Time.CompareTo(b.Time));
-        int remove = 1;
-        double smallestGap = double.PositiveInfinity;
-        for (int i = 1; i < group.Count - 1; i++)
+        int end = index;
+        while (end < front.Count && front[end].Energy >= candidate.Energy) end++;
+        front.RemoveRange(index, end - index);
+        front.Insert(index, candidate);
+    }
+
+    private List<Label> SelectLayer(IEnumerable<List<Label>> fronts, double? alpha)
+    {
+        var labels = new List<Label>();
+        foreach (var front in fronts)
         {
-            double gap = Normalize(group[i + 1].Time - group[i - 1].Time, 0, group[^1].Time - group[0].Time)
-                + Normalize(group[i - 1].Energy - group[i + 1].Energy, 0, group[0].Energy - group[^1].Energy);
-            if (gap < smallestGap) (remove, smallestGap) = (i, gap);
+            if (alpha is double weight && front.Count > 1) SelectWeighted(front, weight);
+            labels.Add(front[0]);
+            for (int i = 1; i < front.Count; i++)
+            {
+                // The retained point is already faster; test only its relative energy excess.
+                var point = front[i];
+                if (Epsilon == 0 || labels[^1].Energy - point.Energy > Epsilon * Math.Abs(point.Energy))
+                    labels.Add(point);
+            }
         }
-        group.RemoveAt(remove);
+        if (labels.Count <= MaxLabelsPerState) return labels;
+
+        // Capacity is a separate heuristic, never a dominance test across configurations.
+        // Alternate between objective rankings to protect both extremes whenever capacity permits.
+        var fastest = labels.OrderBy(l => l.Time).ThenBy(l => l.Energy).ToArray();
+        var cheapest = labels.OrderBy(l => l.Energy).ThenBy(l => l.Time).ToArray();
+        var retained = new HashSet<Label>(ReferenceEqualityComparer.Instance);
+        for (int i = 0; retained.Count < MaxLabelsPerState; i++)
+        {
+            retained.Add(fastest[i]);
+            if (retained.Count < MaxLabelsPerState) retained.Add(cheapest[i]);
+        }
+        return labels.FindAll(retained.Contains);
     }
 
     private static void SelectWeighted(List<Label> group, double alpha)

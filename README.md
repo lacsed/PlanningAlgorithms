@@ -6,7 +6,7 @@ PlanningAlgorithms is a .NET 8 command-line benchmark and C# library for product
 
 ## Build and test
 
-Install the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8). Clone **both repositories into the same parent directory** so the project reference resolves to `../PlanningDES/PlanningDES/PlanningDES.csproj` from this repository's root:
+Install the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8). NuGet restores UltraDES 3.1.2. Clone **both repositories into the same parent directory** so the project reference resolves to `../PlanningDES/PlanningDES/PlanningDES.csproj` from this repository's root:
 
 ```sh
 git clone https://github.com/lacsed/PlanningDES.git
@@ -18,7 +18,7 @@ dotnet test -c Release --no-build --verbosity normal
 dotnet run --project PlanningAlgorithms -c Release --no-build
 ```
 
-The last command runs all 13 planners on two SmallFactory parts. Each part needs 10 seconds on M1 and 5 on M2. Waiting for both machines to become idle between parts takes 30 seconds; overlapping the second part's first stage with the first part's second stage takes 25.
+The last command runs all 13 planners on two SmallFactory parts. Each part needs 10 seconds on M1 and 5 on M2. The `idle` planner now overlaps the second part's first stage with the first part's second stage by default, finishing in 25 seconds. With `--no-overlap` it waits for both machines to become idle between parts and takes 30 seconds.
 
 ## CLI
 
@@ -26,10 +26,12 @@ Run these examples from the repository root. Arguments after `--` go to the benc
 
 ```sh
 dotnet run --project PlanningAlgorithms -c Release -- --help
-dotnet run --project PlanningAlgorithms -c Release -- --problem fms --batch 1 --algorithms hmm,pmt,pml --validate
+dotnet run --project PlanningAlgorithms -c Release -- --problem fms --batch 1 --algorithms hmm,pmt,pml --modular --validate
+dotnet run --project PlanningAlgorithms -c Release -- --algorithms idle,hmm --no-overlap
 dotnet run --project PlanningAlgorithms -c Release -- --problem transferline --batch 3 --algorithms hmm,idle,scovns --gantt gantt-output
-dotnet run --project PlanningAlgorithms -c Release -- --problem fjsp3x3 --batch 1 --algorithms qlearning,sarsa,expectedsarsa --episodes 500 --seed 7
-dotnet run --project PlanningAlgorithms -c Release -- --algorithms pareto,stochastic --no-validate
+dotnet run --project PlanningAlgorithms -c Release -- --algorithms hmmconcat,scovns --vns-iterations 100
+dotnet run --project PlanningAlgorithms -c Release -- --problem fjsp3x3 --batch 1 --algorithms qlearning,sarsa,expectedsarsa --episodes 500 --gamma 0.95 --seed 7
+dotnet run --project PlanningAlgorithms -c Release -- --algorithms abstraction,pareto,stochastic --pareto-labels 256 --no-validate
 ```
 
 | Option | Default | Meaning |
@@ -41,11 +43,21 @@ dotnet run --project PlanningAlgorithms -c Release -- --algorithms pareto,stocha
 | `--gantt <outputDir>` | off | Export the fastest valid table entry. Even with `--no-validate`, export checks candidates in makespan order until it finds a valid one. |
 | `--episodes <N>` | `300` | Training episodes for each selected MDP planner. Zero skips training. |
 | `--seed <N>` | `42` | Integer seed for exploration, randomized search and sampled durations. |
+| `--overlap` / `--no-overlap` | on | Let `idle` try overlapping adjacent factors, or require strict idle boundaries. |
+| `--gamma <value>` | `1.0` | Discount factor for all three MDP planners. Use a decimal point and a value in `[0, 1]`; `1` is undiscounted. |
+| `--vns-iterations <N>` | `50` for `hmmconcat`, `60` for `scovns` | Override both variable neighborhood search budgets. Zero keeps the initial concatenation; it does not disable SCO chunk optimization. |
+| `--pareto-labels <N>` | `512` | Positive limit on labels per supervisor state at each depth. `2147483647` disables trimming. |
+| `--modular` | off | Use synchronized local supervisors for HMM, PMT, PML, the three MDP planners and the three metaheuristics on models that support them. |
 | `--help`, `-h` | | Show usage and exit. |
 
 `SequenceComparator` replays each schedule on the same nominal clocks. It uses `SequenceValidator` for checks and `ScheduleMetricsCalculator` for measurements. Rows are sorted by makespan. **Gap%** is relative to the fastest valid result in this run, not a proven optimum. With checks off, the fastest returned result sets the baseline. **Energy** uses the model's cost and power rates. **AvgPar** is the mean number of active tasks after each event. **Time(ms)** measures one call to `Solve`, excluding comparison and export; startup and JIT compilation can affect short runs.
 
-`pareto` contributes its knee point to the table and reports frontier size, minimum makespan, minimum energy, knee coordinates (time, energy) and hypervolume. `stochastic` contributes the winning policy's nominal schedule and reports expected makespan, P95, worst observed time and standard deviation over 150 sampled executions per candidate.
+The lines below the table depend on which planners ran:
+
+- `Abstraction: 6 -> 2 states (-66.67%), observer=True` shows the original and projected state counts, reduction and observer check on SmallFactory.
+- `MDP greedy policies: Q-Learning=25 (best ep=25, valid=True)` compares each learned policy's independent greedy rollout with its best completed training episode. `Infinity` means no qualifying rollout or episode, for example `best ep=Infinity` with `--episodes 0`. The table ranks the returned schedule, which may come from training or a fallback search. `valid` checks the greedy rollout even with `--no-validate`.
+- `pareto` contributes its knee point to the table and reports frontier size, minimum makespan, minimum energy, knee coordinates (time, energy) and hypervolume.
+- `stochastic` contributes the winning policy's nominal schedule and reports expected makespan, P95, worst observed time and standard deviation over 150 sampled executions per candidate.
 
 `GanttExporter.ExportAll` writes `schedule.csv`, `schedule.json`, `schedule.mmd` (Mermaid), `schedule.svg` and `schedule.html` into the printed directory. Use a different directory to keep earlier exports. Exit codes: `0` success or help, `1` planning, validation or export failure, `2` invalid arguments.
 
@@ -56,18 +68,35 @@ dotnet run --project PlanningAlgorithms -c Release -- --algorithms pareto,stocha
 | `hmm` | `HmmAlgorithm` | Heuristic makespan minimization: retain the fastest prefix for each supervisor state and clock configuration. |
 | `pmt` | `PmtAlgorithm` | Maximize accumulated parallelism subject to event clocks. |
 | `pml` | `PmlAlgorithm` | Maximize logical parallelism, then replay the controllable order with timed completions. |
-| `idle` | `IdleStateFactorizationAlgorithm` | Repeat a production sequence between idle states and solve the remainder. |
+| `idle` | `IdleStateFactorizationAlgorithm` | Repeat an idle-to-idle factor, solve the remainder and try overlapping adjacent factors. |
 | `abstraction` | `AbstractedSupervisorPlanner` | Search a makespan-preserving supervisor abstraction and lift the result to the original model. |
 | `qlearning` | `QLearningAlgorithm` | Learn from the highest-valued enabled next action. |
 | `sarsa` | `SarsaAlgorithm` | Learn from the next action sampled by the exploration policy. |
 | `expectedsarsa` | `ExpectedSarsaAlgorithm` | Average the next-action values under that policy. |
-| `hmmconcat` | `HmmConcatAlgorithm` | Solve smaller batches with HMM and pipeline their starts. |
+| `hmmconcat` | `HmmConcatAlgorithm` | Seed smaller batches with HMM and improve the interleaving of their starts with VNS. |
 | `sco` | `ScoAlgorithm` | Use Supervisory Control Optimization to explore randomized start priorities and local improvements. |
 | `scovns` | `ScoConcatVnsAlgorithm` | Improve concatenated SCO plans by swapping, moving or reversing starts in variable neighborhoods. |
 | `pareto` | `MultiObjectiveParetoPlanner` | Retain non-dominated makespan/energy outcomes and select the point nearest the normalized ideal. |
 | `stochastic` | `StochasticRobustPlanner` | Rank dispatch orders by Monte Carlo risk, minimizing P95 by default. |
 
-Related LACSED research, grouped by topic (links search for the publications). These implementations use the bundled models and defaults; the CLI does not reproduce a paper's experimental setup automatically.
+### Search and replay
+
+PlanningDES's optimized `Scheduler` shares the event layout and timing rules across snapshots, stores clocks in arrays and caches the next uncontrollable deadline. `IsEnabled` checks one event without building a set. When HMM prefixes meet at the same state and depth, `GetClockHash()` indexes their clock configurations and `ClocksEqual()` checks exact equality. Elapsed time is excluded from the key so the faster prefix can replace a slower one. A hash collision alone never merges schedules.
+
+On an `IModularSchedulingProblem`, `PlanningOptions.UseModularSupervisors` lets HMM, PMT, PML and the metaheuristics synchronize local supervisors on demand. This includes both HMM chunk search and evaluation of the concatenated schedule. For RL the CLI sets `MdpConfig.PreferModularSupervisors` from the same switch. Library callers can also use `SolveModular` directly. These planners can search and replay locally; the CLI still compares the returned schedules on the common model.
+
+### Planning methods
+
+- **Idle-state factorization (Bravo et al., IFAC 2018).** Split the order into repeated factors and a remainder. The strict schedule passes through marked idle states. With `AllowOverlap`, the planner tries starting the next factor before all previous operations finish and keeps an improvement only after timed validation. `OverlapUsed` in the result metadata distinguishes a successful overlap from permission to try one.
+- **Observer-preserving abstraction and rework (TAC 2021 / SBAI 2019).** The projection hides completions where possible and keeps distinguishing uncontrollable outcomes visible to preserve the observer property. Search retains concrete states and clocks so the projected plan can be lifted to a timed sequence. `AbstractedSupervisorPlanner(reworkEvents, maxReworkDepth)` bounds designated rework firings across the entire path (default limit 3); controllable starts still consume the order.
+- **HMM-Concat, SCO and SCO-Concat-VNS (CBIC 2025).** The legal sequence generator and evaluator (LSGE) checks priorities against remaining occurrences, supervisor transitions and clocks, and can repair infeasible orders. SCO searches randomized start priorities. Both concatenation planners seed lots, then use alternating `pattern`/`ipattern` masks to interleave one lot's suffix with the next lot's prefix. Each bit selects a source lot, preserving its internal order. VNS explores swaps, insertions and 2-opt reversals of masks or start orders.
+- **Makespan and energy (DEDS 2023).** Exact-key Pareto dominance compares prefixes at the same state and depth only when clocks, remaining counts and open operations match. The label cap can still discard trade-offs. Use `maxLabelsPerState: int.MaxValue` and `epsilon: 0` to avoid trimming and approximate merging. Replayed outcomes are compared exactly.
+- **Undiscounted reinforcement learning (IFAC 2024 / DEDS 2026).** Q-Learning, SARSA and Expected SARSA default to `DiscountFactor = 1.0`. Each step charges elapsed time, so a completed episode's undiscounted reward is negative makespan with the default cost settings. `MdpConfig` also supports energy costs, terminal rewards and exploration settings. `LastTrainedPolicy` exposes the learned decisions separately from the schedule selected by `Solve`.
+- **Uncertain durations and new orders (SBAI 2019).** `StochasticRobustPlanner` runs Monte Carlo replicas in parallel, using matching per-replica seeds across candidate dispatch orders. Custom duration models must support concurrent sampling. For changing demand, `DynamicDemandReplanner.Replan(problem, currentPlan, scenario, options)` keeps the executed prefix and replans only the unfinished work at each release in a `StochasticDemandScenario`. It uses nominal durations; read `EventTimes` alongside `CombinedSequence` to retain waits for arrivals.
+
+### Related research
+
+Links search for the publications. The CLI uses the bundled models and defaults; it does not reproduce a paper's experimental setup automatically.
 
 - **Parallelism and makespan:** [Alves et al., Control Engineering Practice (CEP), 2021](https://scholar.google.com/scholar?q=Alves+Pena+parallelism+makespan+Control+Engineering+Practice+2021).
 - **Idle-state factorization:** [Bravo, Pena, Alves and Takahashi, IFAC 2018](https://scholar.google.com/scholar?q=Bravo+Pena+Alves+Takahashi+idle+states+2018).
@@ -124,6 +153,26 @@ foreach (var point in front.ParetoFrontier)
 var report = new StochasticRobustPlanner().SolveStochastic(
     factory, new TruncatedNormalDurationModel(0.15f), options);
 Console.WriteLine($"P95: {report.BestCandidate.MonteCarlo.P95Makespan:F2}");
+```
+
+For online decisions with a trained policy, use the same supervisor representation, order and timing model for training and execution. `SelectAction` chooses an enabled event; `Step` fires it:
+
+```csharp
+using PlanningAlgorithms.Core;
+using PlanningAlgorithms.Mdp;
+using PlanningDES.Problems;
+
+var factory = new SmallFactory();
+var options = new PlanningOptions { Products = 2, Seed = 42 };
+var config = new MdpConfig(Episodes: 300, DiscountFactor: 1.0);
+var learner = new QLearningAlgorithm(config);
+learner.SolveModular(factory, options);
+TrainedSctPolicy policy = learner.LastTrainedPolicy!;
+
+var env = SctMdpEnvironment.ForModular(factory, options, config);
+for (int i = 0; i < env.Depth && !env.IsTerminal; i++)
+    env.Step(policy.SelectAction(env));
+Console.WriteLine(env.ReachedGoal ? $"Greedy makespan: {env.ElapsedTime}" : "Order unfinished");
 ```
 
 For sequence-only calls, use `Algorithms.HMM(factory, 2)`, `Algorithms.PMT(factory, 2)` or `Algorithms.PML(factory, 2)`. The last returns a logical order; use `PmlAlgorithm.Solve` for a timed schedule. To exercise the CLI in tests, pass two `StringWriter` instances to `BenchmarkRunner.Run(args, output, error)`.

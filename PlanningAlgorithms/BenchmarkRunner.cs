@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using PlanningAlgorithms.Core;
+using PlanningAlgorithms.Mdp;
 using PlanningDES.Problems.Fjsp;
 using PlanningDES.Simulation;
 using UltraDES;
@@ -53,6 +54,7 @@ public static class BenchmarkRunner
         {
             Products = options.Batch,
             Seed = options.Seed,
+            UseModularSupervisors = options.UseModularSupervisors,
             // SequenceComparator runs SequenceValidator and computes metrics for every returned sequence.
             ValidateResult = false
         };
@@ -60,9 +62,10 @@ public static class BenchmarkRunner
         output.WriteLine($"{model} | Batch: {options.Batch} | Episodes: {options.Episodes} | Seed: {options.Seed}");
         var candidates = new List<(string, IEnumerable<AbstractEvent>, double?)>();
         var summaries = new List<string>();
+        var greedyPolicies = new List<string>();
         foreach (string id in options.Algorithms)
         {
-            var planner = AlgorithmRegistry.Algorithms[id](options.Episodes);
+            var planner = AlgorithmRegistry.Algorithms[id](options);
             string name = id switch
             {
                 "idle" => "Idle",
@@ -78,6 +81,9 @@ public static class BenchmarkRunner
                 timer.Stop();
                 candidates.Add((name, result.Sequence, timer.Elapsed.TotalMilliseconds));
                 if (Summary(id, result) is string summary) summaries.Add(summary);
+                if (planner is MdpPlanningAlgorithm && result.Metadata is { } data)
+                    greedyPolicies.Add(string.Create(CultureInfo.InvariantCulture,
+                        $"{name}={data["GreedyPolicyMakespan"]:0.##} (best ep={data["BestEpisodeMakespan"]:0.##}, valid={data["GreedyPolicyValid"]})"));
             }
             catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or TimeoutException)
             {
@@ -88,6 +94,7 @@ public static class BenchmarkRunner
         var entries = SequenceComparator.Compare(problem, candidates, options.Batch, options.Validate);
         WriteTable(entries, output, error);
         foreach (string summary in summaries) output.WriteLine(summary);
+        if (greedyPolicies.Count > 0) output.WriteLine($"MDP greedy policies: {string.Join(", ", greedyPolicies)}");
 
         if (options.GanttDirectory is string directory)
         {
@@ -129,6 +136,9 @@ public static class BenchmarkRunner
         if (result.Metadata is not { } data) return null;
         return id switch
         {
+            "abstraction" => string.Create(CultureInfo.InvariantCulture,
+                $"Abstraction: {data["OriginalStates"]} -> {data["AbstractedStates"]} states " +
+                $"(-{data["StateReductionPercent"]:0.##}%), observer={data["ObserverPropertySatisfied"]}"),
             "pareto" => string.Create(CultureInfo.InvariantCulture,
                 $"Pareto frontier: size={data["ParetoFrontSize"]}, min makespan={data["MinMakespan"]:F2}, " +
                 $"min energy={data["MinEnergy"]:F2}, knee point=({result.Makespan:F2}, {result.TotalEnergy:F2}), " +

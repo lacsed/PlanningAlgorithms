@@ -21,7 +21,7 @@ public sealed class BenchmarkRunnerTests
         Assert.Contains("SmallFactory | Batch: 2 | Episodes: 300 | Seed: 42", output);
         Assert.Equal(13, output.Split('\n').Count(line => line.Contains("Yes")));
         Assert.Matches(@"HMM\s+Yes\s+25\s+0\.00", output);
-        Assert.Matches(@"Idle\s+Yes\s+30\s+20\.00", output);
+        Assert.Matches(@"Idle\s+Yes\s+25\s+0\.00", output);
         Assert.Contains("Pareto frontier: size=1", output);
         Assert.Contains("hypervolume=", output);
         Assert.Contains("Monte Carlo: expected makespan=", output);
@@ -49,9 +49,10 @@ public sealed class BenchmarkRunnerTests
         var directory = Directory.CreateTempSubdirectory();
         try
         {
-            var (code, output, error) = Run("--algorithms", "idle,hmm", "--validate", "--gantt", directory.FullName);
+            var (code, output, error) = Run("--algorithms", "idle,hmm", "--no-overlap", "--validate", "--gantt", directory.FullName);
             Assert.Equal(0, code);
             Assert.Empty(error);
+            Assert.Matches(@"Idle\s+Yes\s+30\s+20\.00", output);
             Assert.Contains(directory.FullName, output);
             foreach (string extension in new[] { "csv", "json", "mmd", "svg", "html" })
                 Assert.True(new FileInfo(Path.Combine(directory.FullName, $"schedule.{extension}")).Length > 0);

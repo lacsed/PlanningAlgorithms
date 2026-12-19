@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading.Tasks;
 using PlanningAlgorithms.Core;
 using PlanningDES;
 using PlanningDES.Simulation;
@@ -33,7 +34,8 @@ public sealed record StochasticPlanningReport(StochasticCandidateEvaluation Best
 
 /// <summary>Robust scheduling under uncertain operation durations for a specified order (LACSED, SBAI 2019).</summary>
 /// <remarks>Each candidate fixes the controllable order. Uncontrollable events follow the sampled
-/// clocks at execution time. All policies are evaluated from the same random seed.</remarks>
+/// clocks at execution time. All policies share the same indexed replica seeds. Duration models
+/// must support concurrent sampling and draw randomness only from the supplied stream.</remarks>
 public sealed class StochasticRobustPlanner : IPlanningAlgorithm
 {
     /// <summary>Configures the risk measure, sample count, pool capacity and deviation penalty.</summary>
@@ -169,14 +171,54 @@ public sealed class StochasticRobustPlanner : IPlanningAlgorithm
         foreach (var candidate in pool)
         {
             RemainingBudget();
-            var simulation = TimedSequenceSimulator.SimulateMonteCarlo(problem, candidate.Sequence,
-                durationModel, MonteCarloIterations, options.Seed, options.EnergyProfile);
+            var simulation = Evaluate(problem, candidate.Starts, durationModel, options);
             evaluations.Add(new(candidate.Name, candidate.Sequence, candidate.Time, simulation, Score(simulation)));
         }
         var ranked = evaluations.OrderBy(c => c.RobustnessScore).ThenBy(c => c.DeterministicMakespan).ToArray();
         if (ranked.Length == 0 || !double.IsFinite(ranked[0].RobustnessScore))
             throw new InvalidOperationException("No candidate completed the order in every simulation.");
         return new(ranked[0], ranked, Criterion, MonteCarloIterations, timer.Elapsed.TotalMilliseconds);
+    }
+
+    private MonteCarloReport Evaluate(ISchedulingProblem problem, AbstractEvent[] starts,
+        IDurationModel durationModel, PlanningOptions options)
+    {
+        // A single-run report uses the simulator's low-allocation dispatch path and distinguishes
+        // inadmissible policies from exceptions raised by the supplied duration model.
+        var replicas = new (bool Completed, float Time, double Energy)[MonteCarloIterations];
+        Parallel.For(0, replicas.Length, i =>
+        {
+            var sample = TimedSequenceSimulator.SimulateMonteCarlo(problem, starts, durationModel,
+                iterations: 1, seed: unchecked(options.Seed + i), energyProfile: options.EnergyProfile);
+            replicas[i] = (sample.SuccessfulRuns == 1, sample.MeanMakespan, sample.MeanEnergy);
+        });
+
+        // Reduce in replica order, not task-completion order, including floating-point sums.
+        var times = new List<float>(replicas.Length);
+        double energy = 0, sumSquares = 0;
+        foreach (var run in replicas)
+        {
+            if (!run.Completed) continue;
+            times.Add(run.Time);
+            double delta = run.Energy - energy;
+            energy += delta / times.Count;
+            sumSquares += delta * (run.Energy - energy);
+        }
+
+        var sorted = times.Order().ToArray();
+        float Percentile(double fraction)
+        {
+            if (sorted.Length == 0) return float.NaN;
+            double position = fraction * (sorted.Length - 1);
+            int lo = (int)position, hi = (int)Math.Ceiling(position);
+            return (float)(sorted[lo] + (position - lo) * (sorted[hi] - sorted[lo]));
+        }
+
+        double mean = times.Count == 0 ? double.NaN : times.Average(t => (double)t);
+        double deviation = times.Count == 0 ? double.NaN : Math.Sqrt(times.Average(t => (t - mean) * (t - mean)));
+        return new(replicas.Length, times.Count, (float)mean, (float)deviation, Percentile(0), Percentile(1),
+            Percentile(.5), Percentile(.9), Percentile(.95), Percentile(.99),
+            times.Count == 0 ? double.NaN : energy, Math.Sqrt(sumSquares / times.Count), times.AsReadOnly());
     }
 
     private double Score(MonteCarloReport samples)

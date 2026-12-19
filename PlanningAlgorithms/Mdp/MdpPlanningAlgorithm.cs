@@ -22,26 +22,28 @@ public enum TdAlgorithmKind
 
 /// <summary>Parameters for tabular temporal-difference planning.</summary>
 public sealed class MdpConfig(TdAlgorithmKind Algorithm = TdAlgorithmKind.QLearning, int Episodes = 400,
-    double Alpha = 0.25, double Gamma = 0.98, ExplorationPolicyKind Exploration = ExplorationPolicyKind.EpsilonGreedy,
+    double Alpha = 0.25, double Gamma = 1.0, ExplorationPolicyKind Exploration = ExplorationPolicyKind.EpsilonGreedy,
     double InitialEpsilon = 0.35, double MinEpsilon = 0.02, double EpsilonDecay = 0.99,
-    double SoftmaxTemperature = 2.0, double EnergyWeight = 0.0, double GoalBonus = 100.0,
-    double DeadlockPenalty = 100.0, bool PreferModularSupervisors = true)
+    double SoftmaxTemperature = 2.0, double EnergyWeight = 0.0, double GoalBonus = 0.0,
+    double DeadlockPenalty = 10_000.0, bool PreferModularSupervisors = true, double? DiscountFactor = null)
 {
     /// <summary>TD update rule.</summary>
     public TdAlgorithmKind Algorithm { get; init; } = Algorithm;
     /// <summary>Training episodes before greedy extraction. Zero permits a rollout without training.</summary>
     public int Episodes { get; init; } = Episodes;
-    /// <summary>Learning rate.</summary>
+    /// <summary>Initial learning rate.</summary>
     public double Alpha { get; init; } = Alpha;
-    /// <summary>Discount factor.</summary>
-    public double Gamma { get; init; } = Gamma;
+    /// <summary>Discount factor. The optional DiscountFactor argument takes precedence over Gamma.</summary>
+    public double Gamma { get; init; } = DiscountFactor ?? Gamma;
+    /// <summary>Alias for Gamma; one gives an undiscounted return.</summary>
+    public double DiscountFactor { get => Gamma; init => Gamma = value; }
     /// <summary>Behavior policy used during training.</summary>
     public ExplorationPolicyKind Exploration { get; init; } = Exploration;
     /// <summary>Initial probability of uniform exploration.</summary>
     public double InitialEpsilon { get; init; } = InitialEpsilon;
     /// <summary>Lower bound for the exploration probability.</summary>
     public double MinEpsilon { get; init; } = MinEpsilon;
-    /// <summary>Per-episode multiplier for epsilon or Boltzmann temperature.</summary>
+    /// <summary>Per-episode multiplier for epsilon above its floor or for Boltzmann temperature.</summary>
     public double EpsilonDecay { get; init; } = EpsilonDecay;
     /// <summary>Initial Boltzmann temperature.</summary>
     public double SoftmaxTemperature { get; init; } = SoftmaxTemperature;
@@ -49,7 +51,7 @@ public sealed class MdpConfig(TdAlgorithmKind Algorithm = TdAlgorithmKind.QLearn
     public double EnergyWeight { get; init; } = EnergyWeight;
     /// <summary>Additional reward for completing the batch at the marked target.</summary>
     public double GoalBonus { get; init; } = GoalBonus;
-    /// <summary>Amount subtracted on reaching a deadlock.</summary>
+    /// <summary>Amount subtracted on deadlock or exhaustion of the episode horizon.</summary>
     public double DeadlockPenalty { get; init; } = DeadlockPenalty;
     /// <summary>Use local synchronization when the problem supports it.</summary>
     public bool PreferModularSupervisors { get; init; } = PreferModularSupervisors;
@@ -63,6 +65,9 @@ public class MdpPlanningAlgorithm : IPlanningAlgorithm
     private readonly MdpConfig _config;
     private readonly TdAlgorithmKind _algorithm;
     private readonly ExplorationPolicy _policy;
+
+    /// <summary>The greedy policy from the last completed search, or null before training.</summary>
+    public TrainedSctPolicy? LastTrainedPolicy { get; private set; }
 
     /// <summary>Creates a planner with a fresh Q-table for each solve.</summary>
     public MdpPlanningAlgorithm(MdpConfig? config = null) : this(config, config?.Algorithm ?? TdAlgorithmKind.QLearning) { }
@@ -99,7 +104,8 @@ public class MdpPlanningAlgorithm : IPlanningAlgorithm
 
         options ??= new();
         var environment = new SctMdpEnvironment(problem, options, _config);
-        var run = Search(environment, options, false);
+        var run = Search(environment, options, false, events => SequenceValidator.Validate(problem, events,
+            batchRestriction: environment.InitialRestriction, checkTiming: true).IsValid);
         return PlanningHelper.BuildResult(Name, problem, run.Sequence, run.ElapsedMs, run.Nodes, options,
             run.Metadata, environment.InitialRestriction);
     }
@@ -109,7 +115,8 @@ public class MdpPlanningAlgorithm : IPlanningAlgorithm
     {
         options ??= new();
         var environment = SctMdpEnvironment.ForModular(problem, options, _config);
-        var run = Search(environment, options, true);
+        var run = Search(environment, options, true, events => SequenceValidator.ValidateModular(problem, events,
+            batchRestriction: environment.InitialRestriction, checkTiming: true).IsValid);
         var trace = TimedSequenceSimulator.SimulateModular(problem, run.Sequence, energyProfile: options.EnergyProfile,
             durationModel: options.DurationModel, rng: new Random(options.Seed));
         var events = trace.Steps.Select(step => step.Event).ToArray();
@@ -127,11 +134,50 @@ public class MdpPlanningAlgorithm : IPlanningAlgorithm
 
     private sealed record Schedule(AbstractEvent[] Sequence, float Makespan, double Cost);
 
-    private SearchResult Search(SctMdpEnvironment environment, PlanningOptions options, bool modular)
+    private sealed class ActionValues(IReadOnlyList<AbstractEvent> actions)
+    {
+        // Optimism encourages exploration, but an unfinished path is not evidence of a free completion.
+        public Dictionary<AbstractEvent, double> Estimates { get; } = actions.ToDictionary(a => a, _ => 0.0);
+        public Dictionary<AbstractEvent, double> Returns { get; } = new();
+
+        public double BackedValue(AbstractEvent action) => Returns.GetValueOrDefault(action, double.NegativeInfinity);
+
+        public Dictionary<AbstractEvent, double> ForDeployment()
+        {
+            if (Returns.Count == 0) return Estimates;
+            foreach (var action in Estimates.Keys)
+                Returns.TryAdd(action, double.NegativeInfinity);
+            return Returns;
+        }
+    }
+
+    private readonly record struct Transition(ActionValues Row, AbstractEvent Action, double Reward);
+
+    // In a deterministic environment a better completed suffix can also improve a different prefix
+    // reaching the same timed state. Replay those improvements without bootstrapping from unseen actions.
+    private void Replay(List<Transition> trajectory)
+    {
+        double continuation = 0;
+        for (int i = trajectory.Count - 1; i >= 0; i--)
+        {
+            var (row, action, reward) = trajectory[i];
+            double target = reward + _config.Gamma * continuation;
+            if (target > row.BackedValue(action))
+            {
+                row.Returns[action] = target;
+                row.Estimates[action] = target;
+            }
+            continuation = row.Returns.Values.Max();
+        }
+    }
+
+    private SearchResult Search(SctMdpEnvironment environment, PlanningOptions options, bool modular,
+        Func<AbstractEvent[], bool> validate)
     {
         var timer = Stopwatch.StartNew();
         var rng = new Random(options.Seed);
-        var table = new Dictionary<MdpStateKey, Dictionary<AbstractEvent, double>>();
+        var table = new Dictionary<MdpStateKey, ActionValues>();
+        var trajectory = new List<Transition>();
         var path = new List<AbstractEvent>();
         long nodes = 0;
         int episodes = 0, successes = 0;
@@ -139,58 +185,63 @@ public class MdpPlanningAlgorithm : IPlanningAlgorithm
 
         bool Expired() => options.MaxTimeMs is int limit && timer.ElapsedMilliseconds >= limit;
 
-        Dictionary<AbstractEvent, double> Row(MdpStateKey key)
+        ActionValues CurrentRow()
         {
-            if (!table.TryGetValue(key, out var row)) table[key] = row = new();
+            var key = environment.CurrentStateKey;
+            if (!table.TryGetValue(key, out var row)) table[key] = row = new(environment.EnabledActions);
             return row;
         }
 
-        // A null episode denotes greedy extraction: no exploration or TD updates.
-        Schedule? Rollout(int? episode)
+        // Alternate optimistic TD sampling with exploration around the best completed suffixes.
+        Func<AbstractEvent, double> Behavior(ActionValues row) => episodes % 2 == 1 && row.Returns.Count != 0
+            ? row.BackedValue : row.Estimates.GetValueOrDefault;
+
+        Schedule? Rollout(TrainedSctPolicy? greedyPolicy = null)
         {
+            environment.Reset();
+            trajectory.Clear();
             path.Clear();
             double energy = 0;
-            var row = Row(environment.Reset());
+            double alpha = _config.Alpha / Math.Sqrt(1 + episodes * _config.Alpha);
+            var row = CurrentRow();
             AbstractEvent? pending = null;
             while (!environment.IsTerminal && path.Count < environment.Depth)
             {
-                if (Expired()) return null;
-                var actions = environment.EnabledActions;
-                var action = pending ?? (episode is int index
-                    ? _policy.SelectAction(actions, row.GetValueOrDefault, index, rng)
-                    : actions.MaxBy(row.GetValueOrDefault)!);
+                if (greedyPolicy is null && Expired()) return null;
+                var action = greedyPolicy?.SelectAction(environment) ?? pending ??
+                    _policy.SelectAction(environment.EnabledActions, Behavior(row), episodes, rng);
                 var step = environment.Step(action);
                 nodes++;
                 path.Add(action);
                 energy += step.StepEnergy;
-                var next = Row(step.NextStateKey);
-                if (episode is int trainingEpisode)
+                var next = CurrentRow();
+                if (greedyPolicy is not null) continue;
+
+                bool timeout = !step.IsTerminal && (path.Count == environment.Depth || Expired());
+                double reward = step.Reward - (timeout ? _config.DeadlockPenalty : 0);
+                trajectory.Add(new(row, action, reward));
+                double continuation = 0;
+                if (!step.IsTerminal && !timeout)
                 {
-                    // Terminal rewards already include the bonus or penalty; never bootstrap them.
-                    double continuation = 0;
-                    if (!step.IsTerminal)
+                    var enabled = environment.EnabledActions;
+                    switch (_algorithm)
                     {
-                        var enabled = environment.EnabledActions;
-                        switch (_algorithm)
-                        {
-                            case TdAlgorithmKind.QLearning:
-                                continuation = enabled.Max(next.GetValueOrDefault);
-                                break;
-                            case TdAlgorithmKind.Sarsa:
-                                // The sample in the target must also be the next behavior action.
-                                pending = _policy.SelectAction(enabled, next.GetValueOrDefault, trainingEpisode, rng);
-                                continuation = next.GetValueOrDefault(pending);
-                                break;
-                            case TdAlgorithmKind.ExpectedSarsa:
-                                var probabilities = _policy.GetActionProbabilities(enabled, next.GetValueOrDefault,
-                                    trainingEpisode);
-                                continuation = probabilities.Sum(p => p.Value * next.GetValueOrDefault(p.Key));
-                                break;
-                        }
+                        case TdAlgorithmKind.QLearning:
+                            continuation = next.Estimates.Values.Max();
+                            break;
+                        case TdAlgorithmKind.Sarsa:
+                            // The sample in the target must also be the next behavior action.
+                            pending = _policy.SelectAction(enabled, Behavior(next), episodes, rng);
+                            continuation = next.Estimates[pending];
+                            break;
+                        case TdAlgorithmKind.ExpectedSarsa:
+                            var probabilities = _policy.GetActionProbabilities(enabled, Behavior(next), episodes);
+                            continuation = probabilities.Sum(p => p.Value * next.Estimates[p.Key]);
+                            break;
                     }
-                    double old = row.GetValueOrDefault(action);
-                    row[action] = old + _config.Alpha * (step.Reward + _config.Gamma * continuation - old);
                 }
+                double old = row.Estimates[action];
+                row.Estimates[action] = old + alpha * (reward + _config.Gamma * continuation - old);
                 row = next;
             }
 
@@ -201,17 +252,24 @@ public class MdpPlanningAlgorithm : IPlanningAlgorithm
 
         while (episodes < _config.Episodes && !Expired())
         {
-            var candidate = Rollout(episodes);
+            var candidate = Rollout();
             if (candidate is null && Expired()) break;
             episodes++;
             if (candidate is null) continue;
             successes++;
+            if (_config.Alpha > 0) Replay(trajectory);
             if (best is null || candidate.Cost < best.Cost) best = candidate;
         }
-        var greedy = Rollout(null);
-        var winner = greedy is not null && (best is null || greedy.Cost < best.Cost) ? greedy : best;
+
+        if (best is null && Expired()) throw new TimeoutException($"{Name} exceeded its search budget of {options.MaxTimeMs} ms.");
+        // Evaluate the exported policy independently of the search budget and the result replay model.
+        var policy = new TrainedSctPolicy(table.ToDictionary(p => p.Key, p => p.Value.ForDeployment()), options.Seed);
+        var greedy = Rollout(policy);
+        if (greedy is not null && !validate(greedy.Sequence)) greedy = null;
+        var winner = greedy is not null && (best is null || greedy.Cost <= best.Cost) ? greedy : best;
         var sequence = winner?.Sequence ?? GuidedRollout();
         timer.Stop();
+        LastTrainedPolicy = policy;
         var metadata = new Dictionary<string, object>
         {
             ["EpisodesRun"] = episodes,
@@ -219,7 +277,9 @@ public class MdpPlanningAlgorithm : IPlanningAlgorithm
             ["SuccessfulEpisodes"] = successes,
             ["UsedModularSupervisors"] = modular,
             ["BestTrainingMakespan"] = best?.Makespan ?? float.PositiveInfinity,
-            ["GreedyPolicyMakespan"] = greedy?.Makespan ?? float.PositiveInfinity
+            ["BestEpisodeMakespan"] = best?.Makespan ?? double.PositiveInfinity,
+            ["GreedyPolicyMakespan"] = greedy?.Makespan ?? double.PositiveInfinity,
+            ["GreedyPolicyValid"] = greedy is not null
         };
         return new(sequence, timer.Elapsed.TotalMilliseconds, nodes, metadata);
 
@@ -239,8 +299,8 @@ public class MdpPlanningAlgorithm : IPlanningAlgorithm
                 if (path.Count < current.Depth && (!seen.TryGetValue(key, out int depth) || path.Count < depth))
                 {
                     seen[key] = path.Count;
-                    var row = Row(key);
-                    foreach (var action in current.EnabledActions.OrderBy(row.GetValueOrDefault))
+                    var row = table.GetValueOrDefault(key)?.Estimates;
+                    foreach (var action in current.EnabledActions.OrderBy(a => row?.GetValueOrDefault(a) ?? 0))
                         stack.Push((current, action, path.Count));
                 }
                 if (!stack.TryPop(out var branch))

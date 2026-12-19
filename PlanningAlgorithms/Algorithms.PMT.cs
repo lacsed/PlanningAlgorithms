@@ -31,11 +31,8 @@ public sealed class PmtAlgorithm : IPlanningAlgorithm
     public string Description => "Maximizes accumulated parallelism subject to event clocks.";
 
     /// <inheritdoc/>
-    public PlanningResult Solve(ISchedulingProblem problem, PlanningOptions? options = null)
-    {
-        var (restriction, depth) = PlanningHelper.ResolveBatch(problem, options);
-        return Solve(problem, restriction, depth, options);
-    }
+    public PlanningResult Solve(ISchedulingProblem problem, PlanningOptions? options = null) =>
+        ClassicSearch.Solve(ClassicMethod.PMT, problem, options ?? new());
 
     /// <summary>Plans and validates an explicit order in place of the batch specified in the options.</summary>
     public PlanningResult Solve(ISchedulingProblem problem, Restriction restriction, int depth,

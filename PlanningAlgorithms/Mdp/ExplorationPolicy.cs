@@ -72,7 +72,8 @@ public sealed class ExplorationPolicy
         double best = values.Values.Max();
         if (_kind == ExplorationPolicyKind.EpsilonGreedy)
         {
-            double epsilon = Math.Max(_minEpsilon, _initialEpsilon * Math.Pow(_epsilonDecay, episode));
+            // Decay only the excess above the floor, so exploration tapers smoothly.
+            double epsilon = _minEpsilon + (_initialEpsilon - _minEpsilon) * Math.Pow(_epsilonDecay, episode);
             double exploit = (1 - epsilon) / values.Values.Count(q => q == best);
             foreach (var action in enabledActions)
                 values[action] = epsilon / values.Count + (values[action] == best ? exploit : 0);

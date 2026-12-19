@@ -18,6 +18,11 @@ internal sealed class BenchmarkOptions
     public string? GanttDirectory { get; private set; }
     public int Episodes { get; private set; } = 300;
     public int Seed { get; private set; } = 42;
+    public bool AllowOverlap { get; private set; } = true;
+    public double Gamma { get; private set; } = 1.0;
+    public int? VnsIterations { get; private set; }
+    public int ParetoLabels { get; private set; } = 512;
+    public bool UseModularSupervisors { get; private set; }
 
     public static string Help => $"""
         Usage: dotnet run --project PlanningAlgorithms -c Release -- [options]
@@ -33,6 +38,12 @@ internal sealed class BenchmarkOptions
           --gantt <outputDir>  Export the fastest valid schedule as CSV, JSON, Mermaid, SVG and HTML
           --episodes <N>       Training episodes per MDP planner (default: 300; 0 skips training)
           --seed <N>           Random seed (default: 42)
+          --overlap            Allow adjacent idle factors to overlap (default)
+          --no-overlap         Require idle boundaries between factors
+          --gamma <value>      MDP discount factor in [0, 1] (default: 1.0)
+          --vns-iterations <N> VNS iterations (defaults: hmmconcat 50, scovns 60; 0 disables VNS)
+          --pareto-labels <N>  Positive label limit per state and depth (default: 512)
+          --modular            Use local supervisors where supported
           --help, -h           Show this help and exit
 
         Example: --problem transferline --batch 3 --algorithms hmm,pmt --gantt gantt-output
@@ -76,6 +87,17 @@ internal sealed class BenchmarkOptions
                 case "--batch": options.Batch = Number(1); break;
                 case "--episodes": options.Episodes = Number(0); break;
                 case "--seed": options.Seed = Number(int.MinValue); break;
+                case "--overlap": options.AllowOverlap = true; break;
+                case "--no-overlap": options.AllowOverlap = false; break;
+                case "--gamma":
+                    if (!double.TryParse(Value(), NumberStyles.Float, CultureInfo.InvariantCulture, out double gamma)
+                        || gamma is not (>= 0 and <= 1))
+                        throw new ArgumentException("--gamma requires a number in [0, 1].");
+                    options.Gamma = gamma;
+                    break;
+                case "--vns-iterations": options.VnsIterations = Number(0); break;
+                case "--pareto-labels": options.ParetoLabels = Number(1); break;
+                case "--modular": options.UseModularSupervisors = true; break;
                 case "--validate": options.Validate = true; break;
                 case "--no-validate": options.Validate = false; break;
                 case "--gantt": options.GanttDirectory = Value(); break;

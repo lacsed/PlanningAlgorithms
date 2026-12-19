@@ -2,16 +2,17 @@ using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using PlanningDES;
 using UltraDES;
 
 namespace PlanningAlgorithms.Abstraction;
 
-/// <summary>Sizes before trimming and after taking the timed-language-preserving quotient.</summary>
+/// <summary>Sizes before trimming and after taking the observer projection.</summary>
 /// <param name="OriginalStates">Number of concrete supervisor states.</param>
 /// <param name="AbstractedStates">Number of live equivalence classes.</param>
 /// <param name="OriginalTransitions">Number of concrete labelled edges.</param>
-/// <param name="AbstractedTransitions">Number of quotient edges, including forced firings.</param>
+/// <param name="AbstractedTransitions">Number of quotient edges, excluding hidden firings.</param>
 /// <param name="StateReductionPercent">Percentage of original states removed.</param>
 /// <param name="TransitionReductionPercent">Percentage of original edges removed.</param>
 /// <param name="ReworkEventsHandled">Distinct designated labels found in the supervisor.</param>
@@ -27,7 +28,8 @@ public sealed class AbstractedSupervisor
     internal AbstractedSupervisor(ISchedulingProblem problem,
         Dictionary<AbstractState, IReadOnlyDictionary<AbstractEvent, AbstractState>> transitions,
         Dictionary<AbstractState, AbstractState> representatives, IReadOnlySet<AbstractEvent> reworkEvents,
-        int maxReworkDepth, AbstractionReport report)
+        int maxReworkDepth, AbstractionReport report, IReadOnlySet<AbstractEvent> observable, bool verified,
+        bool independent)
     {
         _problem = problem;
         InitialState = representatives[problem.InitialState];
@@ -41,12 +43,15 @@ public sealed class AbstractedSupervisor
         ReworkEvents = reworkEvents;
         MaxReworkDepth = maxReworkDepth;
         Report = report;
+        ObservableUncontrollables = observable;
+        ObserverPropertySatisfied = verified;
+        IndependentCompletions = independent;
     }
 
     /// <summary>Representative of the concrete initial state.</summary>
     public AbstractState InitialState { get; }
 
-    /// <summary>Representative of the concrete target, kept in its own class.</summary>
+    /// <summary>Representative of the concrete target, reachable by hidden closure.</summary>
     public AbstractState TargetState { get; }
 
     /// <summary>Live quotient states, including sinks.</summary>
@@ -61,7 +66,7 @@ public sealed class AbstractedSupervisor
     /// <summary>All concrete members of each class. The path prefix determines the actual member.</summary>
     public IReadOnlyDictionary<AbstractState, IReadOnlyList<AbstractState>> LiftMap { get; }
 
-    /// <summary>Links in deterministic completion chains; each link still advances the scheduler.</summary>
+    /// <summary>Projected rows with a single visible, uncontrollable successor.</summary>
     public IReadOnlyDictionary<AbstractState, AbstractEvent> ForcedUncontrollables { get; }
 
     /// <summary>Labels whose cumulative occurrences are bounded along each path.</summary>
@@ -73,160 +78,392 @@ public sealed class AbstractedSupervisor
     /// <summary>Reduction statistics for this graph.</summary>
     public AbstractionReport Report { get; }
 
-    /// <summary>Checks a quotient path from the initial state and returns its concrete event word.</summary>
-    /// <remarks>Labels are unchanged. Follow the actual member, never jump to a representative mid-path.</remarks>
-    /// <exception cref="InvalidOperationException">An edge does not lift or exceeds the rework bound.</exception>
+    /// <summary>True after checking the generated, marked and target languages of the final projection.</summary>
+    public bool ObserverPropertySatisfied { get; }
+
+    /// <summary>Uncontrollable labels retained to distinguish otherwise ambiguous outcomes.</summary>
+    public IReadOnlySet<AbstractEvent> ObservableUncontrollables { get; }
+
+    internal bool IndependentCompletions { get; }
+
+    internal bool Visible(AbstractEvent e) => e.IsControllable || ObservableUncontrollables.Contains(e);
+
+    /// <summary>Completes an observable word on nominal clocks, or checks an explicit concrete path.</summary>
+    /// <remarks>Words containing hidden firings are treated as explicit, including partial paths.
+    /// On an extended observer a starts-only policy leaves the outcome labels unspecified.</remarks>
     public AbstractEvent[] Lift(IEnumerable<AbstractEvent> sequence)
     {
         ArgumentNullException.ThrowIfNull(sequence);
-        var concrete = _problem.Transitions;
+        var word = sequence.ToArray();
+        if (word.Any(e => !Visible(e)))
+        {
+            CheckPath(word);
+            return word;
+        }
+        if (ObservableUncontrollables.Count != 0 && word.All(e => e.IsControllable))
+            return TimedFrontier.Lift(_problem, this, word, terminate: true, startsOnly: true);
+        var projected = InitialState;
+        foreach (var e in word)
+        {
+            if (!Transitions[projected].TryGetValue(e, out var next))
+                throw new InvalidOperationException($"No projected transition on {e} from {projected}.");
+            projected = next;
+        }
+        return TimedFrontier.Lift(_problem, this, word, projected.Equals(TargetState));
+    }
+
+    internal void CheckPath(IEnumerable<AbstractEvent> sequence)
+    {
+        var rows = _problem.Transitions;
         var state = _problem.InitialState;
-        var result = new List<AbstractEvent>();
+        var projected = InitialState;
         int rework = 0;
         foreach (var e in sequence)
         {
             if (ReworkEvents.Contains(e) && ++rework > MaxReworkDepth)
                 throw new InvalidOperationException("The sequence exceeds the rework bound.");
-            if (!Transitions[RepresentativeOf[state]].TryGetValue(e, out var expected) ||
-                !concrete.TryGetValue(state, out var row) || !row.TryGetValue(e, out var next) ||
-                !RepresentativeOf.TryGetValue(next, out var actual) || !actual.Equals(expected))
-                throw new InvalidOperationException($"Cannot lift event {e} at step {result.Count} from {state}.");
-            result.Add(e);
+            if (!rows.TryGetValue(state, out var row) || !row.TryGetValue(e, out var next) ||
+                !RepresentativeOf.TryGetValue(next, out var actual) ||
+                !(Visible(e) ? Transitions[projected].TryGetValue(e, out var dest) && dest.Equals(actual)
+                             : projected.Equals(actual)))
+                throw new InvalidOperationException($"Cannot lift {e} from {state}.");
             state = next;
+            projected = actual;
         }
-        return result.ToArray();
     }
 }
 
-/// <summary>Supervisor abstraction following Pena, Vilela, Alves and Rafael (IEEE TAC, 2021).</summary>
-/// <remarks>
-/// A conservative strong bisimulation keeps every firing visible. PlanningDES clocks depend on the
-/// event word, so equal labelled continuations also have equal times from the same clock snapshot.
-/// The rework budget is carried by the search rather than unrolling cycles in the graph.
-/// </remarks>
+/// <summary>Natural observer abstraction (Pena, Vilela, Alves and Rafael, IEEE TAC, 2021).</summary>
 public static class MakespanPreservingAbstraction
 {
-    /// <summary>Trims the supervisor and refines its live states to a stable labelled partition.</summary>
-    /// <param name="problem">Scheduling problem supplying the supervisor and target.</param>
-    /// <param name="reworkEvents">Optional rework labels (SBAI 2019); no labels are inferred.</param>
-    /// <param name="maxReworkDepth">Path-wide rework limit. Zero excludes all designated edges.</param>
-    /// <exception cref="InvalidOperationException">The initial state cannot reach the target.</exception>
+    /// <summary>Projects onto starts and the smallest extension needed to observe termination.</summary>
     public static AbstractedSupervisor Abstract(ISchedulingProblem problem,
-        ISet<AbstractEvent>? reworkEvents = null, int maxReworkDepth = 3)
+        ISet<AbstractEvent>? reworkEvents = null, int maxReworkDepth = 3) =>
+        Create(problem, reworkEvents, maxReworkDepth, null);
+
+    internal static AbstractedSupervisor Create(ISchedulingProblem problem,
+        ISet<AbstractEvent>? reworkEvents, int maxReworkDepth, Scheduler? clocks)
     {
         ArgumentNullException.ThrowIfNull(problem);
         ArgumentOutOfRangeException.ThrowIfNegative(maxReworkDepth);
-        var supervisor = problem.Supervisor;
-        var rows = supervisor.States.ToDictionary(s => s, _ => new Dictionary<AbstractEvent, AbstractState>());
-        var rework = new HashSet<AbstractEvent>();
-        int edgeCount = 0;
-        foreach (var edge in supervisor.Transitions)
-        {
-            edgeCount++;
-            if (reworkEvents?.Contains(edge.Trigger) == true)
-            {
-                rework.Add(edge.Trigger);
-                if (maxReworkDepth == 0) continue;
-            }
-            rows[edge.Origin].Add(edge.Trigger, edge.Destination);
-        }
-
-        var live = LiveStates(rows, problem.InitialState, problem.TargetState);
-        if (!live.Contains(problem.InitialState))
+        var model = new Model(problem.Transitions, problem.InitialState, problem.TargetState,
+            reworkEvents, maxReworkDepth);
+        if (!model.Live[model.Initial])
             throw new InvalidOperationException("The supervisor has no path to the target.");
-        foreach (var state in live)
-        {
-            var row = rows[state];
-            foreach (var (label, destination) in row)
-                if (!live.Contains(destination)) row.Remove(label);
-        }
 
-        // Keep task ownership, not just the total: two different busy machines need not be equivalent.
-        var blocks = live.GroupBy(s => (Initial: s.Equals(problem.InitialState), Target: s.Equals(problem.TargetState),
-            s.IsMarked, Tasks: TaskProfile(s))).Select(g => g.ToArray()).ToList();
-        var representatives = new Dictionary<AbstractState, AbstractState>(live.Count);
-        while (true)
+        // A direct loss across a hidden edge makes its label mandatory in *every* extension:
+        // hiding more events in any matching continuation would also match the old projection.
+        // For deeper conflicts try extensions in increasing cardinality. The usual factory
+        // case verifies in one pass, with no alphabet search or state-pair product.
+        var pending = new PriorityQueue<HashSet<AbstractEvent>, int>();
+        var seen = new HashSet<HashSet<AbstractEvent>>(HashSet<AbstractEvent>.CreateSetComparer());
+        void Enqueue(HashSet<AbstractEvent> added)
         {
-            foreach (var block in blocks)
-                foreach (var s in block) representatives[s] = block[0];
-            var comparer = new SuccessorComparer(rows, representatives);
-            var refined = new List<AbstractState[]>(blocks.Count);
-            foreach (var block in blocks)
-            {
-                if (block.Length == 1) refined.Add(block);
-                else refined.AddRange(block.GroupBy(s => s, comparer).Select(g => g.ToArray()));
-            }
-            if (refined.Count == blocks.Count) break;
-            blocks = refined;
+            if (seen.Add(added)) pending.Enqueue(added, added.Count);
         }
-
-        var graph = new Dictionary<AbstractState, IReadOnlyDictionary<AbstractEvent, AbstractState>>();
-        foreach (var block in blocks)
+        Enqueue([]);
+        while (pending.TryDequeue(out var added, out _))
         {
-            var representative = block[0];
-            graph.Add(representative, rows[representative].ToDictionary(pair => pair.Key,
-                pair => representatives[pair.Value]).AsReadOnly());
+            var projection = new Projection(model, added);
+            if (projection.Verified)
+                return projection.Build(problem, maxReworkDepth, clocks is not null && added.Count == 0 &&
+                    model.Rework.Count == 0 && model.IndependentCompletions(clocks));
+            if (projection.Required.Count != 0)
+                Enqueue([.. added, .. projection.Required]);
+            else
+                foreach (var e in projection.Hidden) Enqueue([.. added, e]);
         }
-        int edges = graph.Values.Sum(row => row.Count);
-        static double Reduction(int before, int after) => before == 0 ? 0 : 100d * (before - after) / before;
-        var report = new AbstractionReport(rows.Count, graph.Count, edgeCount, edges,
-            Reduction(rows.Count, graph.Count), Reduction(edgeCount, edges), rework.Count);
-        return new AbstractedSupervisor(problem, graph, representatives, rework.ToFrozenSet(), maxReworkDepth, report);
+        throw new InvalidOperationException("Cannot determinize the supervisor.");
     }
 
-    private static string TaskProfile(AbstractState state) => state is AbstractCompoundState compound
-        ? $"({string.Join(',', compound.S.Select(TaskProfile))})"
-        : state.ActiveTasks().ToString(System.Globalization.CultureInfo.InvariantCulture);
-
-    // First traverse from the initial state, then follow only reached edges backwards from the target.
     internal static HashSet<AbstractState> LiveStates(
         Dictionary<AbstractState, Dictionary<AbstractEvent, AbstractState>> rows,
         AbstractState initial, AbstractState target)
     {
-        var predecessors = new Dictionary<AbstractState, List<AbstractState>> { [initial] = [] };
-        var queue = new Queue<AbstractState>();
-        queue.Enqueue(initial);
-        while (queue.TryDequeue(out var state))
-        {
-            if (!rows.TryGetValue(state, out var row)) continue;
-            foreach (var next in row.Values)
-            {
-                if (!predecessors.TryGetValue(next, out var sources))
-                {
-                    predecessors.Add(next, sources = []);
-                    queue.Enqueue(next);
-                }
-                sources.Add(state);
-            }
-        }
-        var live = new HashSet<AbstractState>();
-        if (!predecessors.ContainsKey(target)) return live;
-        live.Add(target);
-        queue.Enqueue(target);
-        while (queue.TryDequeue(out var state))
-            foreach (var source in predecessors[state])
-                if (live.Add(source)) queue.Enqueue(source);
-        return live;
+        var model = new Model(rows, initial, target, null, 0);
+        return model.States.Where((_, i) => model.Live[i]).ToHashSet();
     }
 
-    // Row order is immaterial. A hash collision never substitutes for comparing exact labels and classes.
-    private sealed class SuccessorComparer(Dictionary<AbstractState, Dictionary<AbstractEvent, AbstractState>> rows,
-        Dictionary<AbstractState, AbstractState> classes) : IEqualityComparer<AbstractState>
+    private readonly record struct Edge(int From, AbstractEvent Label, int To);
+
+    // Index the materialized transition table once. In particular, don't reconstruct
+    // UltraDES compound states by enumerating the monolithic supervisor's edges again.
+    private sealed class Model
     {
-        public bool Equals(AbstractState? x, AbstractState? y)
+        internal readonly List<AbstractState> States;
+        internal readonly List<Edge> Edges = [];
+        internal readonly HashSet<AbstractEvent> Rework = [];
+        internal readonly int Initial, Target, OriginalEdges;
+        internal readonly bool[] Live;
+
+        internal Model(Dictionary<AbstractState, Dictionary<AbstractEvent, AbstractState>> rows,
+            AbstractState initial, AbstractState target, ISet<AbstractEvent>? rework, int limit)
         {
-            if (ReferenceEquals(x, y)) return true;
-            if (x is null || y is null || rows[x].Count != rows[y].Count) return false;
-            foreach (var (label, next) in rows[x])
-                if (!rows[y].TryGetValue(label, out var other) || !classes[next].Equals(classes[other])) return false;
-            return true;
+            States = new(rows.Count);
+            var ids = new Dictionary<AbstractState, int>(rows.Count);
+            int Id(AbstractState state)
+            {
+                if (ids.TryGetValue(state, out int id)) return id;
+                ids.Add(state, States.Count);
+                States.Add(state);
+                return States.Count - 1;
+            }
+            Initial = Id(initial);
+
+            OriginalEdges = rows.Values.Sum(r => r.Count);
+            Edges.Capacity = OriginalEdges;
+            if (rework is { Count: > 0 })
+                foreach (var row in rows.Values)
+                    foreach (var e in row.Keys)
+                        if (rework.Contains(e)) Rework.Add(e);
+            // BFS discovers only reachable sources and includes destinations without rows.
+            for (int i = 0; i < States.Count; ++i)
+            {
+                if (!rows.TryGetValue(States[i], out var row)) continue;
+                foreach (var (label, next) in row)
+                    if (limit != 0 || !Rework.Contains(label)) Edges.Add(new(i, label, Id(next)));
+            }
+            bool reachable = ids.TryGetValue(target, out Target);
+            Live = new bool[States.Count];
+            if (!reachable) return;
+            var incoming = new List<int>?[States.Count];
+            foreach (var edge in Edges) (incoming[edge.To] ??= []).Add(edge.From);
+            var queue = new Queue<int>();
+            Live[Target] = true;
+            queue.Enqueue(Target);
+            while (queue.TryDequeue(out int id))
+            {
+                if (incoming[id] is not { } sources) continue;
+                foreach (int source in sources)
+                    if (!Live[source])
+                    {
+                        Live[source] = true;
+                        queue.Enqueue(source);
+                    }
+            }
+            Edges.RemoveAll(edge => !Live[edge.To]);
         }
 
-        public int GetHashCode(AbstractState state)
+        // Sufficient conditions for earliest dispatch of a fixed projected word:
+        // a completion is pending exactly while enabled in the supervisor, changes
+        // no other clock, and commutes with every co-enabled event (diamond law).
+        // The idle target forces every pending completion to occur. Thus an earlier
+        // deadline can always be moved left to its firing time without disabling a
+        // start or delaying any later deadline. Otherwise retain all interleavings.
+        internal bool IndependentCompletions(Scheduler initial)
         {
-            int hash = 0;
-            foreach (var (label, next) in rows[state]) hash ^= HashCode.Combine(label, classes[next]);
-            return hash;
+            var labels = Edges.Select(e => e.Label).Distinct().ToArray();
+            int n = States.Count, width = labels.Length;
+            // Only use a dense index for small alphabets; this is an optimization.
+            if (width > 64 || (long)n * width > 16_000_000) return false;
+            var ids = new Dictionary<AbstractEvent, int>();
+            for (int i = 0; i < width; ++i) ids.Add(labels[i], i);
+            var dest = new int[n * width];
+            var enabled = new ulong[n];
+            var pending = new ulong[n];
+            foreach (var (from, label, to) in Edges)
+            {
+                int e = ids[label];
+                dest[from * width + e] = to + 1;
+                enabled[from] |= 1UL << e;
+                if (!label.IsControllable) pending[from] |= 1UL << e;
+            }
+            ulong active = 0;
+            foreach (var (label, time) in initial.ActiveClocks)
+            {
+                if (time < 0 || float.IsNaN(time)) return false;
+                if (label.IsControllable || !float.IsFinite(time)) continue;
+                if (!ids.TryGetValue(label, out int e)) return false;
+                active |= 1UL << e;
+            }
+            if (active != pending[Initial] || pending[Target] != 0) return false;
+            var triggers = new ulong[width];
+            foreach (var (start, rules) in initial.TimeTable)
+            {
+                if (!ids.TryGetValue(start, out int e)) continue;
+                if (!start.IsControllable) return false;
+                foreach (var (end, dt) in rules)
+                {
+                    if (!float.IsFinite(dt) || dt < 0) return false;
+                    if (end.IsControllable) continue;
+                    if (!ids.TryGetValue(end, out int u)) return false;
+                    triggers[e] |= 1UL << u;
+                }
+            }
+            for (int i = 0; i < n; ++i)
+                for (ulong mask = enabled[i]; mask != 0; mask &= mask - 1)
+                {
+                    int e = BitOperations.TrailingZeroCount(mask);
+                    int j = dest[i * width + e] - 1;
+                    ulong others = pending[i] & ~(1UL << e);
+                    if ((others & triggers[e]) != 0 || pending[j] != (others | triggers[e])) return false;
+                    for (; others != 0; others &= others - 1)
+                    {
+                        int u = BitOperations.TrailingZeroCount(others);
+                        int k = dest[i * width + u] - 1;
+                        if (dest[k * width + e] != dest[j * width + u]) return false;
+                    }
+                }
+            return true;
+        }
+    }
+
+    // Compute the least deterministic congruence identifying epsilon endpoints.
+    // This fuses overlapping subset states: in an observer, two subsets sharing
+    // a concrete member must have identical projected continuation languages.
+    private sealed class Projection
+    {
+        private readonly Model _model;
+        private readonly HashSet<AbstractEvent> _added;
+        private readonly int[] _parent;
+        private readonly Dictionary<AbstractEvent, int>?[] _rows;
+        internal readonly HashSet<AbstractEvent> Required = [];
+        internal readonly HashSet<AbstractEvent> Hidden = [];
+        internal readonly bool Verified;
+
+        private bool Visible(AbstractEvent e) => e.IsControllable || _added.Contains(e);
+
+        private int Root(int i)
+        {
+            while (_parent[i] >= 0)
+            {
+                int p = _parent[i];
+                if (_parent[p] >= 0) _parent[i] = _parent[p];
+                i = p;
+            }
+            return i;
+        }
+
+        internal Projection(Model model, HashSet<AbstractEvent> added)
+        {
+            _model = model;
+            _added = added;
+            int n = model.States.Count;
+            _parent = new int[n];
+            Array.Fill(_parent, -1);
+            _rows = new Dictionary<AbstractEvent, int>?[n];
+            var incoming = new List<int>?[n];
+            var sources = new Dictionary<AbstractEvent, List<int>>();
+            foreach (var (from, label, to) in model.Edges)
+            {
+                if (Visible(label))
+                {
+                    if (!sources.TryGetValue(label, out var list)) sources.Add(label, list = []);
+                    list.Add(from);
+                }
+                else if (from != to)
+                {
+                    Hidden.Add(label);
+                    (incoming[to] ??= []).Add(from);
+                    Union(Root(from), Root(to));
+                }
+            }
+
+            var merges = new Queue<(int, int)>();
+            void Add(int root, AbstractEvent label, int to)
+            {
+                var row = _rows[root] ??= [];
+                if (!row.TryAdd(label, to) && Root(row[label]) != Root(to)) merges.Enqueue((row[label], to));
+            }
+            foreach (var (from, label, to) in model.Edges)
+                if (Visible(label)) Add(Root(from), label, to);
+            while (merges.TryDequeue(out var pair))
+            {
+                int a = Root(pair.Item1), b = Root(pair.Item2);
+                if (a == b) continue;
+                int root = Union(a, b), other = root == a ? b : a;
+                if (_rows[other] is not { } row) continue;
+                foreach (var (label, to) in row) Add(root, label, to);
+                _rows[other] = null;
+            }
+
+            // Reverse epsilon-closure per option, including two distinct termination
+            // predicates. Every member's option set is contained in its class union;
+            // equality of cardinalities therefore proves set equality. Determinism
+            // above extends this one-step test to arbitrary observable suffixes.
+            var actual = new int[n];
+            var expected = new int[n];
+            var seen = new int[n];
+            var counted = new int[n];
+            var queue = new Queue<int>();
+            int stamp = 0;
+            void Check(IEnumerable<int> seeds)
+            {
+                stamp++;
+                foreach (int seed in seeds)
+                {
+                    int root = Root(seed);
+                    if (counted[root] != stamp)
+                    {
+                        counted[root] = stamp;
+                        expected[root]++;
+                    }
+                    seen[seed] = stamp;
+                    queue.Enqueue(seed);
+                }
+                while (queue.TryDequeue(out int state))
+                {
+                    actual[state]++;
+                    if (incoming[state] is not { } predecessors) continue;
+                    foreach (int p in predecessors)
+                        if (seen[p] != stamp)
+                        {
+                            seen[p] = stamp;
+                            queue.Enqueue(p);
+                        }
+                }
+            }
+            foreach (var seeds in sources.Values) Check(seeds);
+            Check(Enumerable.Range(0, n).Where(i => model.Live[i] && model.States[i].IsMarked));
+            Check([model.Target]);
+            Verified = true;
+            for (int i = 0; i < n; i++)
+                if (actual[i] != expected[Root(i)]) Verified = false;
+            if (!Verified)
+                foreach (var (from, label, to) in model.Edges)
+                    if (!Visible(label) && actual[from] != actual[to]) Required.Add(label);
+        }
+
+        private int Union(int a, int b)
+        {
+            if (a == b) return a;
+            if (_parent[a] > _parent[b]) (a, b) = (b, a);
+            _parent[a] += _parent[b];
+            _parent[b] = a;
+            return a;
+        }
+
+        internal AbstractedSupervisor Build(ISchedulingProblem problem, int limit, bool independent)
+        {
+            var states = _model.States;
+            var names = new Dictionary<int, AbstractState>();
+            for (int i = 0; i < states.Count; i++)
+            {
+                if (!_model.Live[i]) continue;
+                int root = Root(i);
+                if (!names.TryGetValue(root, out var name) || (!name.IsMarked && states[i].IsMarked))
+                    names[root] = states[i];
+            }
+            names[Root(_model.Target)] = states[_model.Target];
+            var representatives = new Dictionary<AbstractState, AbstractState>(states.Count);
+            for (int i = 0; i < states.Count; i++)
+                if (_model.Live[i]) representatives.Add(states[i], names[Root(i)]);
+            var graph = new Dictionary<AbstractState, IReadOnlyDictionary<AbstractEvent, AbstractState>>(names.Count);
+            int edges = 0;
+            foreach (var (root, name) in names)
+            {
+                var row = new Dictionary<AbstractEvent, AbstractState>();
+                if (_rows[root] is { } outgoing)
+                    foreach (var (label, to) in outgoing) row.Add(label, names[Root(to)]);
+                graph.Add(name, row.AsReadOnly());
+                edges += row.Count;
+            }
+            static double Reduction(int n, int m) => n == 0 ? 0 : 100d * (n - m) / n;
+            int original = checked((int)problem.Supervisor.Size);
+            var report = new AbstractionReport(original, graph.Count, _model.OriginalEdges, edges,
+                Reduction(original, graph.Count), Reduction(_model.OriginalEdges, edges), _model.Rework.Count);
+            return new AbstractedSupervisor(problem, graph, representatives, _model.Rework.ToFrozenSet(),
+                limit, report, _added.ToFrozenSet(), Verified, independent);
         }
     }
 }

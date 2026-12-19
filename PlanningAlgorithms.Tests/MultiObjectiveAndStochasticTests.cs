@@ -1,6 +1,8 @@
+using PlanningAlgorithms.Core;
 using PlanningAlgorithms.MultiObjective;
 using PlanningAlgorithms.Stochastic;
 using PlanningDES;
+using PlanningDES.Simulation;
 
 namespace PlanningAlgorithms.Tests;
 
@@ -14,10 +16,13 @@ public sealed class MultiObjectiveAndStochasticTests(BenchmarkProblems problems)
     {
         var problem = problems.Get(benchmark);
         var planner = new MultiObjectiveParetoPlanner();
-        var result = planner.SolvePareto(problem, new() { Products = batch, Seed = 42 });
+        var options = new PlanningOptions { Products = batch, Seed = 42 };
+        var result = planner.SolvePareto(problem, options);
+        var hmm = new HmmAlgorithm().Solve(problem, options);
         var frontier = result.ParetoFrontier;
 
         Assert.NotEmpty(frontier);
+        Assert.Contains(frontier, s => s.Makespan <= hmm.Makespan && s.TotalEnergy <= hmm.TotalEnergy);
         Assert.True(result.Hypervolume >= 0);
         Assert.Contains(result.KneeSolution, frontier);
         Assert.Contains(result.MinMakespanSolution, frontier);
@@ -31,6 +36,53 @@ public sealed class MultiObjectiveAndStochasticTests(BenchmarkProblems problems)
                 other.Makespan <= solution.Makespan && other.TotalEnergy <= solution.TotalEnergy &&
                 (other.Makespan < solution.Makespan || other.TotalEnergy < solution.TotalEnergy));
         }
+    }
+
+    [Fact]
+    public void ParallelMonteCarloReproducesSamplesAndRankingWithSameSeed()
+    {
+        var problem = problems.Get(Benchmark.SmallFactory);
+        var planner = new StochasticRobustPlanner(monteCarloIterations: 64, candidatePoolSize: 4);
+        var options = new PlanningOptions { Products = 3, Seed = 37 };
+        var first = planner.SolveStochastic(problem, new UniformDurationModel(), options);
+        var second = planner.SolveStochastic(problem, new UniformDurationModel(), options);
+
+        Assert.True(first.BestCandidate.MonteCarlo.StdDevMakespan > 0);
+        Assert.Equal(planner.MonteCarloIterations, first.BestCandidate.MonteCarlo.MakespanSamples.Count);
+        Assert.Equal(first.AllCandidates.Count, second.AllCandidates.Count);
+        foreach (var (a, b) in first.AllCandidates.Zip(second.AllCandidates))
+        {
+            Assert.Equal(a.CandidateName, b.CandidateName);
+            Assert.Equal(a.Sequence, b.Sequence);
+            Assert.Equal(a.MonteCarlo.MakespanSamples, b.MonteCarlo.MakespanSamples);
+            Assert.Equal(a.MonteCarlo.MeanEnergy, b.MonteCarlo.MeanEnergy);
+            Assert.Equal(a.RobustnessScore, b.RobustnessScore);
+        }
+    }
+
+    [Fact]
+    public void ArrivalDuringProcessingPreservesExecutedPrefixAndCompletesBothOrders()
+    {
+        var problem = problems.Get(Benchmark.SmallFactory);
+        var current = new HmmAlgorithm().Solve(problem, new() { Products = 2 });
+        var arrival = new DemandArrival(5f, problem.InitialRestrition(1), "Urgent part", NewDemandWeight: 0.9);
+        var scenario = new StochasticDemandScenario("Mid-cycle", problem.InitialRestrition(2), [arrival]);
+        var result = new DynamicDemandReplanner().Replan(problem, current.Sequence, scenario);
+
+        Assert.True(result.IsValid);
+        var validation = SequenceValidator.Validate(problem, result.CombinedSequence,
+            batchRestriction: scenario.TotalDemand(), checkTiming: true);
+        Assert.True(validation.IsValid, string.Join(Environment.NewLine, validation.Violations));
+        Assert.True(validation.FulfilledBatchGoal);
+        var metrics = Assert.Single(result.ArrivalMetrics);
+        Assert.Equal(1, metrics.PrefixLength);
+        Assert.Equal(current.Sequence[0], result.CombinedSequence[0]);
+        Assert.Equal(arrival.ArrivalTime, result.ArrivalTime);
+        // The first part is already on M1. The urgent part takes the second slot, not the last.
+        Assert.Equal(35f, result.TotalMakespan);
+        Assert.Equal(result.EventTimes[^1], result.TotalMakespan);
+        Assert.Equal(25f, result.NewDemandCompletionTime);
+        Assert.Equal(20f, metrics.ResponseTime);
     }
 
     public enum Distribution { TruncatedNormal, Uniform }

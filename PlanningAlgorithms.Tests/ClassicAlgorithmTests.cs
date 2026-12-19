@@ -6,10 +6,34 @@ using PlanningDES.Simulation;
 namespace PlanningAlgorithms.Tests;
 
 /// <summary>Integration checks against the PlanningDES factory models.</summary>
-public sealed class ClassicAlgorithmTests
+[Collection(nameof(BenchmarkProblems))]
+public sealed class ClassicAlgorithmTests(BenchmarkProblems problems)
 {
     private static readonly IPlanningAlgorithm[] Planners =
         [new HmmAlgorithm(), new PmtAlgorithm(), new PmlAlgorithm()];
+
+    [Theory]
+    [InlineData(Benchmark.SmallFactory, 2)]
+    [InlineData(Benchmark.Fms, 1)]
+    public void LocalSupervisorsMatchMonolithicMakespans(Benchmark benchmark, int batch)
+    {
+        var problem = problems.Get(benchmark);
+        var localOptions = new PlanningOptions { Products = batch, UseModularSupervisors = true };
+        foreach (var planner in Planners)
+        {
+            var global = planner.Solve(problem, new() { Products = batch });
+            var local = planner.Solve(problem, localOptions);
+
+            Assert.False(Assert.IsType<bool>(global.Metadata!["UsedModularSupervisors"]));
+            Assert.True(Assert.IsType<bool>(local.Metadata!["UsedModularSupervisors"]));
+            Assert.True(global.Validation?.IsValid);
+            Assert.True(local.Validation?.IsValid);
+            BenchmarkProblems.AssertValid(problem, local.Sequence, batch);
+            Assert.Equal(global.Makespan, local.Makespan);
+            if (benchmark == Benchmark.SmallFactory || planner is HmmAlgorithm)
+                Assert.Equal(benchmark == Benchmark.SmallFactory ? 25f : 238f, local.Makespan);
+        }
+    }
 
     /// <summary>Both sequence APIs retain the controllable order of the corresponding planner.</summary>
     [Fact]
@@ -55,7 +79,7 @@ public sealed class ClassicAlgorithmTests
     [Fact]
     public void NamedOrderOverridesProductsForSearchAndValidation()
     {
-        var problem = new FlexibleManufacturingSystem();
+        var problem = problems.Get(Benchmark.Fms);
         var options = new PlanningOptions
         {
             Products = 5,

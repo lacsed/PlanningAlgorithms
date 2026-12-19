@@ -10,6 +10,7 @@ using PlanningAlgorithms.Stochastic;
 using PlanningDES;
 using PlanningDES.Problems;
 using PlanningDES.Problems.Fjsp;
+using UltraDES;
 
 namespace PlanningAlgorithms;
 
@@ -26,20 +27,53 @@ internal static class AlgorithmRegistry
         ["fjsp3x3"] = () => FjspTranslator.Translate(FjspBenchmarks.CreateBlocking3x3())
     };
 
-    internal static readonly Dictionary<string, Func<int, IPlanningAlgorithm>> Algorithms = new()
+    internal static readonly Dictionary<string, Func<BenchmarkOptions, IPlanningAlgorithm>> Algorithms = new()
     {
         ["hmm"] = _ => new HmmAlgorithm(),
         ["pmt"] = _ => new PmtAlgorithm(),
         ["pml"] = _ => new PmlAlgorithm(),
-        ["idle"] = _ => new IdleStateFactorizationAlgorithm(),
+        ["idle"] = o => new IdleStateFactorizationAlgorithm(allowOverlap: o.AllowOverlap),
         ["abstraction"] = _ => new AbstractedSupervisorPlanner(),
-        ["qlearning"] = n => new QLearningAlgorithm(new MdpConfig(Episodes: n)),
-        ["sarsa"] = n => new SarsaAlgorithm(new MdpConfig(Episodes: n)),
-        ["expectedsarsa"] = n => new ExpectedSarsaAlgorithm(new MdpConfig(Episodes: n)),
-        ["hmmconcat"] = _ => new HmmConcatAlgorithm(),
+        ["qlearning"] = o => new QLearningAlgorithm(MdpSettings(o)),
+        ["sarsa"] = o => new SarsaAlgorithm(MdpSettings(o)),
+        ["expectedsarsa"] = o => new ExpectedSarsaAlgorithm(MdpSettings(o)),
+        ["hmmconcat"] = o => o.VnsIterations is int n ? new HmmConcatOverride(n) : new HmmConcatAlgorithm(),
         ["sco"] = _ => new ScoAlgorithm(),
-        ["scovns"] = _ => new ScoConcatVnsAlgorithm(),
-        ["pareto"] = _ => new MultiObjectiveParetoPlanner(),
+        ["scovns"] = o => o.VnsIterations is int n ? new ScoConcatVnsAlgorithm(vnsIterations: n) : new ScoConcatVnsAlgorithm(),
+        ["pareto"] = o => new MultiObjectiveParetoPlanner(maxLabelsPerState: o.ParetoLabels),
         ["stochastic"] = _ => new StochasticRobustPlanner()
     };
+
+    private static MdpConfig MdpSettings(BenchmarkOptions options) => new(Episodes: options.Episodes,
+        DiscountFactor: options.Gamma, PreferModularSupervisors: options.UseModularSupervisors);
+
+    // HmmConcatAlgorithm fixes its iteration count at 50. For an explicit CLI override,
+    // supply its HMM seed to the same concatenation and neighborhood search pipeline.
+    private sealed class HmmConcatOverride(int iterations) : IPlanningAlgorithm
+    {
+        private readonly HmmConcatAlgorithm _planner = new();
+        public string Name => _planner.Name;
+        public string Description => _planner.Description;
+
+        public PlanningResult Solve(ISchedulingProblem problem, PlanningOptions? options = null)
+        {
+            var lsge = new LsgeEvaluator(problem, options ?? new());
+            return BatchConcatenation.Plan(lsge, Name, _planner.ChunkSize, SolveChunk, iterations);
+
+            AbstractEvent[] SolveChunk(LsgeEvaluator.Batch batch)
+            {
+                try
+                {
+                    var (word, _, nodes) = ClassicSearch.Run(ClassicMethod.HMM, problem, batch.Order, batch.Depth, lsge.Options);
+                    lsge.Count(nodes);
+                    return word;
+                }
+                catch (InvalidOperationException)
+                {
+                    // As in HMM-Concat, repair when controllable-first pruning leaves no seed.
+                    return lsge.Repair(batch, []).Sequence;
+                }
+            }
+        }
+    }
 }

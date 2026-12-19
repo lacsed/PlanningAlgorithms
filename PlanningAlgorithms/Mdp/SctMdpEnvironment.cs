@@ -36,6 +36,9 @@ public readonly record struct MdpStateKey
 
     /// <inheritdoc/>
     public override int GetHashCode() => _hash;
+
+    /// <summary>Stable lookup key for a trained policy on the same supervisor and batch layout.</summary>
+    public override string ToString() => _slots is null ? string.Empty : $"{_state}:{string.Join(',', _slots)}";
 }
 
 /// <summary>One firing, including its immediate reward and the terminal status of its successor.</summary>
@@ -107,10 +110,12 @@ public sealed class SctMdpEnvironment
         object problem = (object?)modular ?? global!;
         _energy = options.EnergyProfile ?? (problem as IEnergyAwareProblem)?.EnergyProfile;
         var timers = _initialScheduler.TimeTable;
-        _starts = InitialRestriction.Counts.Keys.Where(e => e.IsControllable).ToArray();
+        _starts = InitialRestriction.Counts.Keys.Where(e => e.IsControllable)
+            .OrderBy(e => e.ToString(), StringComparer.Ordinal).ToArray();
         // A controllable with a constant zero clock needs no slot, but timed starts do.
         _clocks = _initialScheduler.ActiveClocks.Where(p => !p.Key.IsControllable || p.Value != 0)
-            .Select(p => p.Key).Union(timers.Values.SelectMany(row => row.Select(t => t.end))).ToArray();
+            .Select(p => p.Key).Union(timers.Values.SelectMany(row => row.Select(t => t.end)))
+            .OrderBy(e => e.ToString(), StringComparer.Ordinal).ToArray();
         if (_energy is not null)
         {
             var map = (problem as IResourceMappedProblem)?.ResourceMap;
@@ -182,7 +187,8 @@ public sealed class SctMdpEnvironment
         }
         else next = _transitions![(AbstractState)_state][action];
 
-        float dt = _scheduler[action];
+        var nextScheduler = _scheduler.Update(action);
+        float dt = nextScheduler.ElapsedTime - _scheduler.ElapsedTime;
         double energy = 0;
         if (_energy is not null)
         {
@@ -193,7 +199,7 @@ public sealed class SctMdpEnvironment
         }
         _state = next;
         if (action.IsControllable) _remaining = _remaining.Update(action);
-        _scheduler = _scheduler.Update(action);
+        _scheduler = nextScheduler;
         Refresh();
 
         double reward = -dt - _config.EnergyWeight * energy;
@@ -235,6 +241,7 @@ public sealed class SctMdpEnvironment
         var enabled = actions.Where(e => !e.IsControllable || _remaining.CanFire(e)).ToList();
         if (_controllableFirst && enabled.Any(e => e.IsControllable))
             enabled.RemoveAll(e => !e.IsControllable);
+        enabled.Sort((a, b) => string.CompareOrdinal(a.ToString(), b.ToString()));
         EnabledActions = enabled.AsReadOnly();
     }
 }

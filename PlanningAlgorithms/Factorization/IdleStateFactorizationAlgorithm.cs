@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Linq;
 using PlanningAlgorithms.Abstraction;
@@ -20,7 +21,6 @@ namespace PlanningAlgorithms.Factorization;
 public sealed class IdleStateFactorizationAlgorithm : IPlanningAlgorithm
 {
     private readonly int _factorBatchSize;
-    private readonly bool _allowOverlap;
     private readonly bool _searchBestFactor;
     private readonly int _maxFactor;
 
@@ -29,16 +29,19 @@ public sealed class IdleStateFactorizationAlgorithm : IPlanningAlgorithm
     /// <param name="allowOverlap">Try dispatching the next factor's starts before draining completions.</param>
     /// <param name="searchBestFactor">Compare all feasible sizes through <paramref name="maxFactor"/>.</param>
     /// <param name="maxFactor">Largest size to compare when optimizing.</param>
-    public IdleStateFactorizationAlgorithm(int factorBatchSize = 1, bool allowOverlap = false,
+    public IdleStateFactorizationAlgorithm(int factorBatchSize = 1, bool allowOverlap = true,
         bool searchBestFactor = false, int maxFactor = 4)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(factorBatchSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxFactor);
         _factorBatchSize = factorBatchSize;
-        _allowOverlap = allowOverlap;
+        AllowOverlap = allowOverlap;
         _searchBestFactor = searchBestFactor;
         _maxFactor = maxFactor;
     }
+
+    /// <summary>Whether adjacent factors may run concurrently. Disable for strict idle barriers.</summary>
+    public bool AllowOverlap { get; init; }
 
     /// <inheritdoc/>
     public string Name => nameof(IdleStateFactorizationAlgorithm);
@@ -68,6 +71,7 @@ public sealed class IdleStateFactorizationAlgorithm : IPlanningAlgorithm
         var timer = Stopwatch.StartNew();
         var idle = FindSymmetricallyReachableIdleStates(problem).ToHashSet();
         var search = new TimedFrontier(problem, options, timer);
+        long stitchingNodes = 0;
         var transitions = problem.Transitions;
         var initial = problem.InitialScheduler;
         bool sampled = options.DurationModel is not (null or DeterministicDurationModel);
@@ -143,7 +147,8 @@ public sealed class IdleStateFactorizationAlgorithm : IPlanningAlgorithm
                 var exact = new Candidate(size, copies, remainder, factor.Depth,
                     path.Clocks.ElapsedTime - initial.ElapsedTime, sequence, clocks.ElapsedTime);
                 Consider(exact);
-                if (_allowOverlap && !single) Consider(TryOverlap(problem, exact, order));
+                if (AllowOverlap && !single)
+                    Consider(TryOverlap(problem, exact, order, search, ref stitchingNodes));
             }
         }
 
@@ -169,12 +174,13 @@ public sealed class IdleStateFactorizationAlgorithm : IPlanningAlgorithm
             ["OverlapUsed"] = best.Pipeline is not null
         };
         double elapsed = timer.Elapsed.TotalMilliseconds;
+        long nodes = search.NodesExplored + stitchingNodes;
         if (sampled && best.Pipeline is not null)
         {
             try
             {
                 var pipeline = PlanningHelper.BuildResult(Name, problem, best.Pipeline, elapsed,
-                    search.NodesExplored, options, metadata, order);
+                    nodes, options, metadata, order);
                 if (pipeline.Trace?.ReachedTargetState == true && pipeline.Validation is not { IsValid: false })
                     return pipeline;
             }
@@ -185,31 +191,94 @@ public sealed class IdleStateFactorizationAlgorithm : IPlanningAlgorithm
             metadata["OverlapUsed"] = false;
         }
         var result = sampled && best.FactorDepth > 0 && best.FactorDepth < depth
-            ? ReplayAtBarriers(problem, best, options, order, elapsed, search.NodesExplored, metadata)
+            ? ReplayAtBarriers(problem, best, options, order, elapsed, nodes, metadata)
             : PlanningHelper.BuildResult(Name, problem, best.Pipeline ?? best.Sequence, elapsed,
-                search.NodesExplored, options, metadata, order);
+                nodes, options, metadata, order);
         if (result.Trace?.ReachedTargetState != true || result.Validation is { IsValid: false })
             throw new InvalidOperationException("The factorized schedule failed concrete replay.");
         return result;
     }
 
-    private static Candidate TryOverlap(ISchedulingProblem problem, Candidate exact, Restriction order)
+    // A cursor for each start label identifies its next unused occurrence in the idle word.
+    // Different offsets can converge; only the earliest arrival at identical clocks and cursors matters.
+    private readonly record struct StitchKey(AbstractState State, Scheduler Clocks, int[] Cursors)
     {
-        SimulationTrace trace;
-        try
+        public bool Equals(StitchKey other) => State.Equals(other.State) && Clocks.ClocksEqual(other.Clocks)
+            && Cursors.AsSpan().SequenceEqual(other.Cursors);
+
+        public override int GetHashCode()
         {
-            trace = TimedSequenceSimulator.Simulate(problem, exact.Sequence, autoCompleteUncontrollables: true);
+            var hash = new HashCode();
+            hash.Add(State);
+            hash.Add(Clocks.GetClockHash());
+            foreach (int cursor in Cursors) hash.Add(cursor);
+            return hash.ToHashCode();
         }
-        catch (InvalidOperationException)
+    }
+
+    private sealed record Stitch(StitchKey Key, ImmutableStack<AbstractEvent> Path, int Started);
+
+    private static Candidate TryOverlap(ISchedulingProblem problem, Candidate exact, Restriction order,
+        TimedFrontier search, ref long nodes)
+    {
+        var starts = PlanningHelper.ExtractControllable(exact.Sequence);
+        int width = exact.Sequence.Take(exact.FactorDepth).Count(e => e.IsControllable);
+        var groups = starts.Select((e, i) => (e, i)).GroupBy(p => p.e, p => p.i).ToArray();
+        var labels = groups.Select((g, i) => (g.Key, i)).ToDictionary(p => p.Key, p => p.i);
+        var positions = groups.Select(g => g.ToArray()).ToArray();
+        var rows = problem.Transitions;
+        var best = exact;
+
+        // Offset zero redispatches the original starts. Larger windows also allow starts
+        // from the next word to pass blocked starts, but never to exceed their total count.
+        foreach (int offset in new[] { 0, width / 2, width }.Distinct())
         {
-            // A next start can disable a later completion. Keep the independently checked idle word.
-            return exact;
+            var root = new StitchKey(problem.InitialState, problem.InitialScheduler, new int[labels.Count]);
+            Stitch[] layer = [new(root, ImmutableStack<AbstractEvent>.Empty, 0)];
+            for (int step = 0; step < exact.Sequence.Length && layer.Length != 0; step++)
+            {
+                search.CheckBudget();
+                var next = new Dictionary<StitchKey, Stitch>();
+                foreach (var node in layer)
+                {
+                    nodes++;
+                    var (state, clocks, cursors) = node.Key;
+                    if (!rows.TryGetValue(state, out var row)) continue;
+                    foreach (var (e, dest) in row)
+                    {
+                        if (!clocks.IsEnabled(e) || clocks.ElapsedTime + clocks[e] >= best.Makespan) continue;
+                        var updated = cursors;
+                        if (e.IsControllable)
+                        {
+                            if (!labels.TryGetValue(e, out int label) || cursors[label] == positions[label].Length ||
+                                positions[label][cursors[label]] > node.Started + offset) continue;
+                            updated = (int[])cursors.Clone();
+                            updated[label]++;
+                        }
+                        int started = node.Started + (e.IsControllable ? 1 : 0);
+                        int left = exact.Sequence.Length - step - 1;
+                        if (starts.Length - started > left || (left == 0 && !dest.Equals(problem.TargetState)))
+                            continue;
+                        var key = new StitchKey(dest, clocks.Update(e), updated);
+                        if (next.TryGetValue(key, out var old) && old.Key.Clocks.ElapsedTime <= key.Clocks.ElapsedTime)
+                            continue;
+                        next[key] = new(key, node.Path.Push(e), started);
+                    }
+                }
+                // Retain waiting branches as well: the earliest injection can block a later completion.
+                layer = next.Values.OrderBy(n => n.Key.Clocks.ElapsedTime).ThenByDescending(n => n.Started)
+                    .Take(offset == 0 ? 8 : 96).ToArray();
+            }
+            foreach (var node in layer)
+            {
+                var events = node.Path.Reverse().ToArray();
+                if (!SequenceValidator.Validate(problem, events, batchRestriction: order, checkTiming: true).IsValid)
+                    continue;
+                best = exact with { Pipeline = events, Makespan = node.Key.Clocks.ElapsedTime };
+                break;
+            }
         }
-        if (!trace.ReachedTargetState || trace.Steps.Count != exact.Sequence.Length || trace.Makespan >= exact.Makespan)
-            return exact;
-        var events = trace.Steps.Select(step => step.Event).ToArray();
-        if (!SequenceValidator.Validate(problem, events, batchRestriction: order, checkTiming: true).IsValid) return exact;
-        return exact with { Pipeline = events, Makespan = trace.Makespan };
+        return best;
     }
 
     // Stochastic replay treats the starts as a policy and would otherwise overlap adjacent words.

@@ -15,6 +15,9 @@ public sealed class PlanningOptions
     /// <summary>Consider only controllable events when at least one can fire.</summary>
     public bool ControllableFirst { get; init; } = true;
 
+    /// <summary>When true and the problem implements IModularSchedulingProblem, search over modular local supervisors without composing a monolithic supervisor.</summary>
+    public bool UseModularSupervisors { get; init; } = false;
+
     /// <summary>Check the replayed sequence against the supervisor and production order.</summary>
     public bool ValidateResult { get; init; } = true;
 
