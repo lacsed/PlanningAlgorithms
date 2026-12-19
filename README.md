@@ -1,2 +1,142 @@
 # PlanningAlgorithms
-A project with the production planning algorithms developed on LACSED
+
+PlanningAlgorithms is a .NET 8 command-line benchmark and C# library for production scheduling with discrete event systems (DES) at LACSED/UFMG. The planners choose an order for factory events. [PlanningDES](https://github.com/lacsed/PlanningDES) supplies the models, supervisors, timed replay, validation, energy accounting and Gantt charts.
+
+[Build and test](#build-and-test) · [CLI](#cli) · [Algorithms and papers](#algorithms-and-papers) · [C# examples](#c-examples) · [Resumo em português](#resumo-em-português)
+
+## Build and test
+
+Install the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8). Clone **both repositories into the same parent directory** so the project reference resolves to `../PlanningDES/PlanningDES/PlanningDES.csproj` from this repository's root:
+
+```sh
+git clone https://github.com/lacsed/PlanningDES.git
+git clone https://github.com/lacsed/PlanningAlgorithms.git
+cd PlanningAlgorithms
+dotnet restore
+dotnet build -c Release --no-restore
+dotnet test -c Release --no-build --verbosity normal
+dotnet run --project PlanningAlgorithms -c Release --no-build
+```
+
+The last command runs all 13 planners on two SmallFactory parts. Each part needs 10 seconds on M1 and 5 on M2. Waiting for both machines to become idle between parts takes 30 seconds; overlapping the second part's first stage with the first part's second stage takes 25.
+
+## CLI
+
+Run these examples from the repository root. Arguments after `--` go to the benchmark.
+
+```sh
+dotnet run --project PlanningAlgorithms -c Release -- --help
+dotnet run --project PlanningAlgorithms -c Release -- --problem fms --batch 1 --algorithms hmm,pmt,pml --validate
+dotnet run --project PlanningAlgorithms -c Release -- --problem transferline --batch 3 --algorithms hmm,idle,scovns --gantt gantt-output
+dotnet run --project PlanningAlgorithms -c Release -- --problem fjsp3x3 --batch 1 --algorithms qlearning,sarsa,expectedsarsa --episodes 500 --seed 7
+dotnet run --project PlanningAlgorithms -c Release -- --algorithms pareto,stochastic --no-validate
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--problem <name>` | `smallfactory` | `smallfactory`, `fms`, `transferline`, `clustertool`, `ezpeleta`, `fjsp` (Small2x2) or `fjsp3x3` (Blocking3x3) |
+| `--batch <N>` | `2` | Positive number of standard batches. One FMS batch makes one A and one B; one job-shop batch runs each job once. |
+| `--algorithms <list>` | `all` | All planners or comma-separated IDs from the table below. |
+| `--validate` / `--no-validate` | on | Check supervisor, timing, final state and batch counts, or show `-` in the Valid column and skip comparison checks. |
+| `--gantt <outputDir>` | off | Export the fastest valid table entry. Even with `--no-validate`, export checks candidates in makespan order until it finds a valid one. |
+| `--episodes <N>` | `300` | Training episodes for each selected MDP planner. Zero skips training. |
+| `--seed <N>` | `42` | Integer seed for exploration, randomized search and sampled durations. |
+| `--help`, `-h` | | Show usage and exit. |
+
+`SequenceComparator` replays each schedule on the same nominal clocks. It uses `SequenceValidator` for checks and `ScheduleMetricsCalculator` for measurements. Rows are sorted by makespan. **Gap%** is relative to the fastest valid result in this run, not a proven optimum. With checks off, the fastest returned result sets the baseline. **Energy** uses the model's cost and power rates. **AvgPar** is the mean number of active tasks after each event. **Time(ms)** measures one call to `Solve`, excluding comparison and export; startup and JIT compilation can affect short runs.
+
+`pareto` contributes its knee point to the table and reports frontier size, minimum makespan, minimum energy, knee coordinates (time, energy) and hypervolume. `stochastic` contributes the winning policy's nominal schedule and reports expected makespan, P95, worst observed time and standard deviation over 150 sampled executions per candidate.
+
+`GanttExporter.ExportAll` writes `schedule.csv`, `schedule.json`, `schedule.mmd` (Mermaid), `schedule.svg` and `schedule.html` into the printed directory. Use a different directory to keep earlier exports. Exit codes: `0` success or help, `1` planning, validation or export failure, `2` invalid arguments.
+
+## Algorithms and papers
+
+| CLI ID | Implementation | How it chooses a schedule |
+| --- | --- | --- |
+| `hmm` | `HmmAlgorithm` | Heuristic makespan minimization: retain the fastest prefix for each supervisor state and clock configuration. |
+| `pmt` | `PmtAlgorithm` | Maximize accumulated parallelism subject to event clocks. |
+| `pml` | `PmlAlgorithm` | Maximize logical parallelism, then replay the controllable order with timed completions. |
+| `idle` | `IdleStateFactorizationAlgorithm` | Repeat a production sequence between idle states and solve the remainder. |
+| `abstraction` | `AbstractedSupervisorPlanner` | Search a makespan-preserving supervisor abstraction and lift the result to the original model. |
+| `qlearning` | `QLearningAlgorithm` | Learn from the highest-valued enabled next action. |
+| `sarsa` | `SarsaAlgorithm` | Learn from the next action sampled by the exploration policy. |
+| `expectedsarsa` | `ExpectedSarsaAlgorithm` | Average the next-action values under that policy. |
+| `hmmconcat` | `HmmConcatAlgorithm` | Solve smaller batches with HMM and pipeline their starts. |
+| `sco` | `ScoAlgorithm` | Use Supervisory Control Optimization to explore randomized start priorities and local improvements. |
+| `scovns` | `ScoConcatVnsAlgorithm` | Improve concatenated SCO plans by swapping, moving or reversing starts in variable neighborhoods. |
+| `pareto` | `MultiObjectiveParetoPlanner` | Retain non-dominated makespan/energy outcomes and select the point nearest the normalized ideal. |
+| `stochastic` | `StochasticRobustPlanner` | Rank dispatch orders by Monte Carlo risk, minimizing P95 by default. |
+
+Related LACSED research, grouped by topic (links search for the publications). These implementations use the bundled models and defaults; the CLI does not reproduce a paper's experimental setup automatically.
+
+- **Parallelism and makespan:** [Alves et al., Control Engineering Practice (CEP), 2021](https://scholar.google.com/scholar?q=Alves+Pena+parallelism+makespan+Control+Engineering+Practice+2021).
+- **Idle-state factorization:** [Bravo, Pena, Alves and Takahashi, IFAC 2018](https://scholar.google.com/scholar?q=Bravo+Pena+Alves+Takahashi+idle+states+2018).
+- **Uncertain durations and rework:** [SBAI 2019](https://scholar.google.com/scholar?q=SBAI+2019+Pena+sequenciamento+eventos+discretos+retrabalho).
+- **Makespan-preserving abstraction:** [Pena, Vilela, Alves and Rafael, IEEE Transactions on Automatic Control (TAC), 2021](https://scholar.google.com/scholar?q=Pena+Vilela+Alves+Rafael+makespan+abstraction+2021).
+- **Makespan and energy:** [Discrete Event Dynamic Systems (DEDS), 2023](https://scholar.google.com/scholar?q=Pena+makespan+energy+Discrete+Event+Dynamic+Systems+2023).
+- **Supervisory control and learning:** [Sarsur et al., JCAES 2023](https://scholar.google.com/scholar?q=Sarsur+Pena+supervisory+control+reinforcement+learning+2023).
+- **Scheduling and optimization:** [IFAC 2024](https://scholar.google.com/scholar?q=Pena+supervisory+control+task+sequencing+IFAC+2024), [DEDS 2026](https://scholar.google.com/scholar?q=Pena+task+sequencing+Discrete+Event+Dynamic+Systems+2026) and [Gonçalves et al., CBIC 2025](https://scholar.google.com/scholar?q=Goncalves+Pena+CBIC+2025+sequenciamento).
+
+## C# examples
+
+The executable assembly also exposes a library API. From the repository root, create a sibling console project and reference it:
+
+```sh
+dotnet new console -f net8.0 -o ../PlanningDemo
+dotnet add ../PlanningDemo/PlanningDemo.csproj reference PlanningAlgorithms/PlanningAlgorithms.csproj
+```
+
+Replace the demo's `Program.cs` with this example and run `dotnet run --project ../PlanningDemo -c Release`:
+
+```csharp
+using PlanningAlgorithms;
+using PlanningAlgorithms.Core;
+using PlanningDES.Problems;
+using PlanningDES.Simulation;
+
+var factory = new SmallFactory();
+var options = new PlanningOptions { Products = 2, ValidateResult = true, Seed = 42 };
+IPlanningAlgorithm planner = new HmmAlgorithm();
+PlanningResult result = planner.Solve(factory, options);
+
+if (result.Validation?.IsValid == true && result.Trace is { } trace)
+{
+    Console.WriteLine($"{result.AlgorithmName}: {result.Makespan} s, energy {result.TotalEnergy:F2}");
+    GanttExporter.ExportAll(trace, "gantt-output");
+}
+```
+
+For the full Pareto frontier and sampled risk report, use the specialized methods instead of `Solve`:
+
+```csharp
+using PlanningAlgorithms.Core;
+using PlanningAlgorithms.MultiObjective;
+using PlanningAlgorithms.Stochastic;
+using PlanningDES;
+using PlanningDES.Problems;
+
+var factory = new SmallFactory();
+var options = new PlanningOptions { Products = 2, Seed = 42 };
+var front = new MultiObjectiveParetoPlanner().SolvePareto(factory, options);
+foreach (var point in front.ParetoFrontier)
+    Console.WriteLine($"Time: {point.Makespan}, energy: {point.TotalEnergy:F2}");
+
+var report = new StochasticRobustPlanner().SolveStochastic(
+    factory, new TruncatedNormalDurationModel(0.15f), options);
+Console.WriteLine($"P95: {report.BestCandidate.MonteCarlo.P95Makespan:F2}");
+```
+
+For sequence-only calls, use `Algorithms.HMM(factory, 2)`, `Algorithms.PMT(factory, 2)` or `Algorithms.PML(factory, 2)`. The last returns a logical order; use `PmlAlgorithm.Solve` for a timed schedule. To exercise the CLI in tests, pass two `StringWriter` instances to `BenchmarkRunner.Run(args, output, error)`.
+
+## Resumo em português
+
+O **PlanningAlgorithms** reúne 13 algoritmos do LACSED/UFMG para sequenciamento da produção em sistemas a eventos discretos. A biblioteca **PlanningDES** fornece os modelos, os supervisores e a simulação temporizada. É possível comparar HMM, PMT e PML com fatoração por estados ociosos, abstração, aprendizado por reforço, meta-heurísticas, otimização multiobjetivo e planejamento sob incerteza.
+
+Instale o SDK do .NET 8 e clone os dois repositórios lado a lado, conforme as [instruções de compilação e teste](#build-and-test). Na raiz de `PlanningAlgorithms`, execute:
+
+```sh
+dotnet run --project PlanningAlgorithms -c Release
+dotnet run --project PlanningAlgorithms -c Release -- --problem smallfactory --batch 2 --algorithms hmm,idle,pareto,stochastic --validate --gantt gantt-output
+```
+
+Sem argumentos, o programa compara todos os algoritmos na SmallFactory com duas peças. A tabela mostra a validade da sequência, o tempo total de produção (*makespan*), a diferença percentual em relação ao melhor resultado válido, a energia, o paralelismo médio e o tempo de execução do algoritmo. A validação é ativada por padrão. `--gantt` exporta o melhor sequenciamento válido em cinco formatos; abra `gantt-output/schedule.html` no navegador. Use `--help` para consultar as opções.
