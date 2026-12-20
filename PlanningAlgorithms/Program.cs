@@ -23,6 +23,9 @@ internal sealed class BenchmarkOptions
     public int? VnsIterations { get; private set; }
     public int ParetoLabels { get; private set; } = 512;
     public bool UseModularSupervisors { get; private set; }
+    public int PredictionHorizon { get; private set; } = 6;
+    public int ControlHorizon { get; private set; } = 1;
+    public int ConsensusRounds { get; private set; } = 5;
 
     public static string Help => $"""
         Usage: dotnet run --project PlanningAlgorithms -c Release -- [options]
@@ -43,6 +46,9 @@ internal sealed class BenchmarkOptions
           --gamma <value>      MDP discount factor in [0, 1] (default: 1.0)
           --vns-iterations <N> VNS iterations (defaults: hmmconcat 50, scovns 60; 0 disables VNS)
           --pareto-labels <N>  Positive label limit per state and depth (default: 512)
+          --horizon <N>        MPSC prediction horizon Np (default: 6)
+          --control-horizon <N> MPSC control horizon Nc (default: 1)
+          --consensus-rounds <N> Max stochastic consensus iterations per step (default: 5)
           --modular            Use local supervisors where supported
           --help, -h           Show this help and exit
 
@@ -79,7 +85,7 @@ internal sealed class BenchmarkOptions
                 case "--algorithms":
                     string list = Value().ToLowerInvariant();
                     options.Algorithms = list == "all" ? AlgorithmRegistry.Algorithms.Keys.ToArray()
-                        : list.Split(',', StringSplitOptions.TrimEntries).Distinct().ToArray();
+                        : list.Split(',', StringSplitOptions.TrimEntries).Select(id => id == "consensus" ? "dmpsc" : id).Distinct().ToArray();
                     foreach (string id in options.Algorithms)
                         if (!AlgorithmRegistry.Algorithms.ContainsKey(id))
                             throw new ArgumentException($"Unknown algorithm '{id}'.");
@@ -97,6 +103,9 @@ internal sealed class BenchmarkOptions
                     break;
                 case "--vns-iterations": options.VnsIterations = Number(0); break;
                 case "--pareto-labels": options.ParetoLabels = Number(1); break;
+                case "--horizon": options.PredictionHorizon = Number(1); break;
+                case "--control-horizon": options.ControlHorizon = Number(1); break;
+                case "--consensus-rounds": options.ConsensusRounds = Number(1); break;
                 case "--modular": options.UseModularSupervisors = true; break;
                 case "--validate": options.Validate = true; break;
                 case "--no-validate": options.Validate = false; break;

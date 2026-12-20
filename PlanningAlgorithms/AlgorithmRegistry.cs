@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using PlanningAlgorithms.Abstraction;
 using PlanningAlgorithms.Core;
 using PlanningAlgorithms.Factorization;
+using PlanningAlgorithms.Decentralized;
 using PlanningAlgorithms.Mdp;
+using PlanningAlgorithms.Mpsc;
 using PlanningAlgorithms.Metaheuristics;
 using PlanningAlgorithms.MultiObjective;
 using PlanningAlgorithms.Stochastic;
@@ -24,7 +26,8 @@ internal static class AlgorithmRegistry
         ["clustertool"] = () => new LinearClusterTool(),
         ["ezpeleta"] = () => new EzpeletaFms(),
         ["fjsp"] = () => FjspTranslator.Translate(FjspBenchmarks.CreateSmall2x2()),
-        ["fjsp3x3"] = () => FjspTranslator.Translate(FjspBenchmarks.CreateBlocking3x3())
+        ["fjsp3x3"] = () => FjspTranslator.Translate(FjspBenchmarks.CreateBlocking3x3()),
+        ["utm"] = () => new AirspaceCorridorUtm()
     };
 
     internal static readonly Dictionary<string, Func<BenchmarkOptions, IPlanningAlgorithm>> Algorithms = new()
@@ -41,7 +44,9 @@ internal static class AlgorithmRegistry
         ["sco"] = _ => new ScoAlgorithm(),
         ["scovns"] = o => o.VnsIterations is int n ? new ScoConcatVnsAlgorithm(vnsIterations: n) : new ScoConcatVnsAlgorithm(),
         ["pareto"] = o => new MultiObjectiveParetoPlanner(maxLabelsPerState: o.ParetoLabels),
-        ["stochastic"] = _ => new StochasticRobustPlanner()
+        ["stochastic"] = _ => new StochasticRobustPlanner(),
+        ["mpsc"] = o => new MpscPlanningAlgorithm(new MpscConfig(PredictionHorizon: o.PredictionHorizon, ControlHorizon: o.ControlHorizon, UseModularSupervisors: o.UseModularSupervisors)),
+        ["dmpsc"] = o => new DecentralizedConsensusMdpAlgorithm(new DecentralizedConsensusConfig(Episodes: o.Episodes, DiscountFactor: o.Gamma, MaxConsensusIterations: o.ConsensusRounds, UseModularSupervisors: o.UseModularSupervisors || true, Seed: o.Seed))
     };
 
     private static MdpConfig MdpSettings(BenchmarkOptions options) => new(Episodes: options.Episodes,

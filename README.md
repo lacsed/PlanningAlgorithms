@@ -189,3 +189,13 @@ dotnet run --project PlanningAlgorithms -c Release -- --problem smallfactory --b
 ```
 
 Sem argumentos, o programa compara todos os algoritmos na SmallFactory com duas peças. A tabela mostra a validade da sequência, o tempo total de produção (*makespan*), a diferença percentual em relação ao melhor resultado válido, a energia, o paralelismo médio e o tempo de execução do algoritmo. A validação é ativada por padrão. `--gantt` exporta o melhor sequenciamento válido em cinco formatos; abra `gantt-output/schedule.html` no navegador. Use `--help` para consultar as opções.
+
+
+## Model Predictive Supervisory Control & Decentralized Consensus (Loures 2026)
+
+Based on M. P. Loures, *"Hierarchical UTM via Model Predictive Supervisory Control"* (MSc Dissertation, PPGEE/UFMG, 2026):
+
+- **`MpscPlanningAlgorithm` (`--algorithms mpsc`):** Receding-horizon Model Predictive Supervisory Control (MPSC) over monolithic or local-modular DES supervisors (`PredictionHorizon` $N_p$, `ControlHorizon` $N_c$, `BeamWidth`), supporting multi-objective and time-varying cost models (`ITimeVaryingCostModel`, `DefaultMpscCostModel`, `TimeVaryingPriorityCostModel`), dynamic prohibited events $P$, early-event incentives $I$, and nominal-string deviation minimization.
+- **`DecentralizedConsensusMdpAlgorithm` (`--algorithms dmpsc` / `consensus`):** Decentralized adaptive coordination combining supervisor localization (modular local supervisors), local MDPs, and synchronous stochastic consensus (`ConsensusMixingParameter` $\zeta$, `LocalBlendParameter` $\eta$, `MaxConsensusIterations`) under formal supervisory admissibility.
+- **UTM Benchmark (`--problem utm`):** Uses `PlanningDES.Problems.AirspaceCorridorUtm` (heterogeneous UAVs sharing an urban airspace corridor and charging station under mutual exclusion).
+- **CLI flags:** `--horizon <N>`, `--control-horizon <N>`, `--consensus-rounds <N>`.
