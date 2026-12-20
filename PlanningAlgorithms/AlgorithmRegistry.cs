@@ -52,6 +52,8 @@ internal static class AlgorithmRegistry
             ["factored-lp"] = o => new FactoredLpMdpAlgorithm(new FactoredLpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma)),
             ["lag"] = o => new LagrangianMdpAlgorithm(new LagrangianMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma)),
             ["lagrangian"] = o => new LagrangianMdpAlgorithm(new LagrangianMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma)),
+        ["amdp"] = o => new AdaptiveMdpPlanningAlgorithm(new AdaptiveMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma, UseModularLagrangian: o.UseModularSupervisors)),
+        ["adaptive-mdp"] = o => new AdaptiveMdpPlanningAlgorithm(new AdaptiveMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma, UseModularLagrangian: o.UseModularSupervisors)),
         ["dmpsc"] = o => new DecentralizedConsensusMdpAlgorithm(new DecentralizedConsensusConfig(Episodes: o.Episodes, DiscountFactor: o.Gamma, MaxConsensusIterations: o.ConsensusRounds, UseModularSupervisors: o.UseModularSupervisors || true, Seed: o.Seed))
     };
 

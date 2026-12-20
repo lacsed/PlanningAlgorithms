@@ -209,3 +209,10 @@ Based on M. P. Loures, *"Hierarchical UTM via Model Predictive Supervisory Contr
 - **`TimedSequenceGeneration`**: TSG with dynamic truncation. **`LocalModularAdditivePolicy`** reproduces the additive TSG-LM heuristic for comparison.
 - **`FourMachineTwoBufferSystem`**: the 4-machine / 2-buffer counterexample in which TSG-LM disagrees with the monolithic policy.
 - **CLI**: `--algorithms bmdp` (or `bisim-mdp`); add `--modular` for the compositional reduction. `--bisim-benchmark [--batch N] [--gamma g]` prints the verification table.
+
+## Adaptive Autoregressive MDP (Online Uncontrollable Weight Learning)
+
+- **Weighted solvers & warm-start**: `ModifiedValueIterationSolver.Solve`, `LagrangianMdpSolver.Solve`, and `ModularMdpDecomposition.RankGreedyActions` accept optional positive uncontrollable event weights `P(e | x) = w_e / sum_{e' in Γ(x) ∩ Σ_u} w_{e'}` and warm-start initial values/multipliers.
+- **`AutoregressiveEventWeightEstimator`**: learns uncontrollable weights online from competing-risks races (online Bradley–Terry / Plackett–Luce log-weight updates), observed processing-time EWMA (`1 / d_hat`), or a hybrid blend (`WeightUpdateMode.CompetingRisksRace`, `DurationEwma`, `Hybrid`), with forgetting factor for non-stationary plants.
+- **`AdaptiveTimedSequenceGeneration` & `AdaptiveMdpPlanningAlgorithm`**: executes TSG with incremental warm-start replanning (monolithic MVI or modular Lagrangian) and supports rolling multi-batch adaptation, stochastic `IDurationModel`, and mid-run duration overrides.
+- **CLI**: `--algorithms amdp` (or `adaptive-mdp`; add `--modular` for warm-started Lagrangian). `--adaptive-mdp-benchmark [--batch N] [--gamma g]` prints standard, heterogeneous, regime-shift, and Monte Carlo stochastic comparison tables.

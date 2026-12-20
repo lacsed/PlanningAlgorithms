@@ -7,7 +7,8 @@ namespace PlanningAlgorithms.Mdp;
 /// <summary>Solution of Modified Value Iteration: optimal values and action values.</summary>
 public sealed class MviSolution
 {
-    internal MviSolution(SctMdpModel model, double gamma, double[] values, double[] waitValues, int iterations, double residual)
+    internal MviSolution(SctMdpModel model, double gamma, double[] values, double[] waitValues, int iterations,
+        double residual, double[]? uncontrollableWeights = null)
     {
         Model = model;
         Gamma = gamma;
@@ -15,6 +16,7 @@ public sealed class MviSolution
         WaitValues = waitValues;
         Iterations = iterations;
         Residual = residual;
+        UncontrollableWeights = uncontrollableWeights;
     }
 
     /// <summary>Solved model.</summary>
@@ -34,6 +36,9 @@ public sealed class MviSolution
 
     /// <summary>Final Bellman residual (infinity norm).</summary>
     public double Residual { get; }
+
+    /// <summary>Uncontrollable event weights used when solving, or null for uniform weights.</summary>
+    public double[]? UncontrollableWeights { get; }
 
     /// <summary>Action value <c>Q*(x, a)</c> of a controllable event, or null when it is disabled.</summary>
     public double? ControllableValue(int state, int eventId)
@@ -71,32 +76,63 @@ public static class ModifiedValueIterationSolver
     public const double DefaultGamma = 0.7;
 
     /// <summary>Runs value iteration until the Bellman residual is at most <paramref name="tolerance"/>.</summary>
-    /// <remarks>Gauss-Seidel sweeps are used; the fixed point is unique for <c>γ &lt; 1</c>.</remarks>
+    /// <remarks>
+    /// Gauss-Seidel sweeps are used; the fixed point is unique for <c>γ &lt; 1</c>.
+    /// When <paramref name="uncontrollableWeights"/> is null, enabled uncontrollable events are weighted uniformly.
+    /// When <paramref name="initialValues"/> is provided, value iteration warm-starts from it.
+    /// </remarks>
     public static MviSolution Solve(SctMdpModel model, double gamma = DefaultGamma, double tolerance = 1e-12,
-        int maxIterations = 1_000_000)
+        int maxIterations = 1_000_000, double[]? uncontrollableWeights = null, double[]? initialValues = null)
     {
         ArgumentNullException.ThrowIfNull(model);
         if (!(gamma >= 0 && gamma < 1)) throw new ArgumentOutOfRangeException(nameof(gamma), "Gamma must be in [0, 1).");
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(tolerance);
 
+        double[]? weightsCopy = null;
+        if (uncontrollableWeights is not null)
+        {
+            if (uncontrollableWeights.Length != model.Events.Length)
+                throw new ArgumentException(
+                    $"Expected {model.Events.Length} event weights, got {uncontrollableWeights.Length}.",
+                    nameof(uncontrollableWeights));
+            weightsCopy = new double[uncontrollableWeights.Length];
+            for (int e = 0; e < uncontrollableWeights.Length; e++)
+            {
+                double w = uncontrollableWeights[e];
+                if (model.Uncontrollable[e] && (!double.IsFinite(w) || w <= 0))
+                    throw new ArgumentOutOfRangeException(nameof(uncontrollableWeights),
+                        $"Weight for uncontrollable event {model.Events[e]} must be finite and positive.");
+                weightsCopy[e] = w;
+            }
+        }
+
         int n = model.StateCount;
         var v = new double[n];
+        if (initialValues is not null)
+        {
+            if (initialValues.Length != n)
+                throw new ArgumentException(
+                    $"Expected {n} initial values, got {initialValues.Length}.",
+                    nameof(initialValues));
+            Array.Copy(initialValues, v, n);
+        }
+
         var next = new double[n];
         double residual = double.PositiveInfinity;
         int iterations = 0;
         while (residual > tolerance && iterations < maxIterations)
         {
-            residual = Sweep(model, gamma, v, next);
+            residual = Sweep(model, gamma, v, next, weightsCopy);
             (v, next) = (next, v);
             iterations++;
         }
 
         var wait = new double[n];
-        for (int x = 0; x < n; x++) wait[x] = WaitValue(model, gamma, v, x);
-        return new MviSolution(model, gamma, v, wait, iterations, residual);
+        for (int x = 0; x < n; x++) wait[x] = WaitValue(model, gamma, v, x, weightsCopy);
+        return new MviSolution(model, gamma, v, wait, iterations, residual, weightsCopy);
     }
 
-    private static double Sweep(SctMdpModel model, double gamma, double[] v, double[] result)
+    private static double Sweep(SctMdpModel model, double gamma, double[] v, double[] result, double[]? weights)
     {
         double residual = 0;
         for (int x = 0; x < model.StateCount; x++)
@@ -109,7 +145,7 @@ public static class ModifiedValueIterationSolver
                 double q = model.Rewards[y] + gamma * v[y];
                 if (q > best) best = q;
             }
-            double w = WaitValue(model, gamma, v, x);
+            double w = WaitValue(model, gamma, v, x, weights);
             if (!double.IsNaN(w) && w > best) best = w;
             if (double.IsNegativeInfinity(best)) best = 0;
             residual = Math.Max(residual, Math.Abs(best - v[x]));
@@ -120,12 +156,27 @@ public static class ModifiedValueIterationSolver
         return residual;
     }
 
-    private static double WaitValue(SctMdpModel model, double gamma, double[] v, int x)
+    private static double WaitValue(SctMdpModel model, double gamma, double[] v, int x, double[]? weights)
     {
         var u = model.UncontrollableNext[x];
         if (u.Length == 0) return double.NaN;
-        double sum = 0;
-        foreach (int y in u) sum += model.Rewards[y] + gamma * v[y];
-        return sum / u.Length;
+        if (weights is null)
+        {
+            double sum = 0;
+            foreach (int y in u) sum += model.Rewards[y] + gamma * v[y];
+            return sum / u.Length;
+        }
+
+        var uEvents = model.UncontrollableEvents[x];
+        double weightedSum = 0;
+        double totalWeight = 0;
+        for (int i = 0; i < u.Length; i++)
+        {
+            double w = weights[uEvents[i]];
+            int y = u[i];
+            weightedSum += w * (model.Rewards[y] + gamma * v[y]);
+            totalWeight += w;
+        }
+        return totalWeight > 0 ? weightedSum / totalWeight : double.NaN;
     }
 }

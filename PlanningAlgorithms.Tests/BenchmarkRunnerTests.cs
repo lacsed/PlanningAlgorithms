@@ -19,7 +19,7 @@ public sealed class BenchmarkRunnerTests
         Assert.Equal(0, code);
         Assert.Empty(error);
         Assert.Contains("SmallFactory | Batch: 2 | Episodes: 300 | Seed: 42", output);
-        Assert.Equal(21, output.Split('\n').Count(line => line.Contains("Yes")));
+        Assert.Equal(23, output.Split('\n').Count(line => line.Contains("Yes")));
         Assert.Matches(@"HMM\s+Yes\s+25\s+0\.00", output);
         Assert.Matches(@"Idle\s+Yes\s+25\s+0\.00", output);
         Assert.Contains("Pareto frontier: size=1", output);

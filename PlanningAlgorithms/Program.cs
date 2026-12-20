@@ -10,7 +10,9 @@ internal static class Program
         ? BisimulationBenchmark.Run(args, Console.Out)
         : args.Contains("--modular-mdp-benchmark")
             ? ModularMdpBenchmark.Run(args, Console.Out)
-            : BenchmarkRunner.Run(args, Console.Out, Console.Error);
+            : args.Contains("--adaptive-mdp-benchmark")
+                ? AdaptiveMdpBenchmark.Run(args, Console.Out)
+                : BenchmarkRunner.Run(args, Console.Out, Console.Error);
 }
 
 internal sealed class BenchmarkOptions

@@ -152,6 +152,9 @@ public static class BenchmarkRunner
             "lag" or "lagrangian" => string.Create(CultureInfo.InvariantCulture,
                 $"LagrangianMDP: {data["TotalVariables"]} local vars, L(0)={data["UncoordinatedUpperBound"]:F4} -> " +
                 $"L(lambda*)={data["OptimizedUpperBound"]:F4}, iters={data["SubgradientIterations"]}, gamma={data["Gamma"]:0.##}"),
+            "amdp" or "adaptive-mdp" => string.Create(CultureInfo.InvariantCulture,
+                $"AdaptiveMDP ({data["Mode"]}, {data["WeightUpdateMode"]}): replans={data["ReplanCount"]}, " +
+                $"iters={data["ColdStartIterations"]}->{data["AverageWarmStartIterations"]:F1}, gamma={data["Gamma"]:0.##}"),
             "stochastic" => string.Create(CultureInfo.InvariantCulture,
                 $"Monte Carlo: expected makespan={data["ExpectedMakespan"]:F2}, P95={data["P95Makespan"]:F2}, " +
                 $"worst-case={data["WorstCaseMakespan"]:F2}, stdDev={data["StdDevMakespan"]:F2}"),

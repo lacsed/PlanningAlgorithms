@@ -28,7 +28,9 @@ public sealed class LagrangianMdpSolution
         double bestDualObjective,
         double initialDualObjective,
         int iterations,
-        double solveMilliseconds)
+        double solveMilliseconds,
+        int totalLocalSweeps = 0,
+        double[]? uncontrollableWeights = null)
     {
         Decomposition = decomposition;
         LocalValues = bestLocalValues;
@@ -40,6 +42,8 @@ public sealed class LagrangianMdpSolution
         InitialDualObjective = initialDualObjective;
         Iterations = iterations;
         SolveMilliseconds = solveMilliseconds;
+        TotalLocalSweeps = totalLocalSweeps;
+        UncontrollableWeights = uncontrollableWeights;
     }
 
     /// <summary>Factored modular decomposition.</summary>
@@ -54,30 +58,36 @@ public sealed class LagrangianMdpSolution
     /// <summary>Discount factor gamma in [0, 1).</summary>
     public double Gamma { get; }
 
-    /// <summary>Uncoordinated dual upper bound L(0)(x_0) at lambda = 0.</summary>
+    /// <summary>Uncoordinated dual upper bound L(0)(x_0) at lambda = 0 (or at initial multipliers when warm-started).</summary>
     public double UncoordinatedUpperBound { get; }
 
-    /// <summary>Tightened dual upper bound L(lambda*)(x_0) >= V*_mono(x_0).</summary>
+    /// <summary>Tightened dual upper bound L(lambda*)(x_0) &gt;= V*_mono(x_0) (exact weak duality under null weights).</summary>
     public double OptimizedUpperBound { get; }
 
     /// <summary>Weighted dual objective F(lambda*) = sum_i sum_s c_i(s) V_i*(s; lambda*).</summary>
     public double BestDualObjective { get; }
 
-    /// <summary>Initial weighted dual objective F(0).</summary>
+    /// <summary>Initial weighted dual objective F(0) (or at initial multipliers when warm-started).</summary>
     public double InitialDualObjective { get; }
 
     /// <summary>Number of projected subgradient iterations executed.</summary>
     public int Iterations { get; }
 
+    /// <summary>Total Gauss-Seidel sweeps performed across all local MDPs.</summary>
+    public int TotalLocalSweeps { get; }
+
     /// <summary>Wall-clock solve time in milliseconds.</summary>
     public double SolveMilliseconds { get; }
+
+    /// <summary>Uncontrollable event weights used when solving, or null for the standard unweighed relaxation.</summary>
+    public double[]? UncontrollableWeights { get; }
 
     /// <summary>Evaluates the dual upper bound L(lambda*)(x) = sum_i V_i*(x_i; lambda*) at a modular state.</summary>
     public double ValueOf(ModularState state) => Decomposition.EvaluateAdditive(state, LocalValues);
 
     /// <summary>Computes the 1-step greedy action ranking over the exact enabled intersection Γ(x).</summary>
     public (AbstractEvent Event, double Value)[] RankActions(ModularState state) =>
-        Decomposition.RankGreedyActions(state, LocalValues, Gamma);
+        Decomposition.RankGreedyActions(state, LocalValues, Gamma, UncontrollableWeights);
 }
 
 /// <summary>
@@ -89,17 +99,32 @@ public sealed class LagrangianMdpSolution
 /// M_i(lambda) over X_i where local events earn r_i(x'_i) + lambda_{i,e} and external events e not in Sigma_i
 /// allow staying at x_i with reward r_i(x_i) + max_{e not in Sigma_i} lambda_{i,e}.</para>
 /// <para>By weak duality, for every zero-sum lambda and every reachable global state x,
-/// L(lambda)(x) = sum_i V_i*(x_i; lambda) >= V*_mono(x). Minimizing the convex dual via projected subgradient
+/// L(lambda)(x) = sum_i V_i*(x_i; lambda) &gt;= V*_mono(x). Minimizing the convex dual via projected subgradient
 /// descent tightens the upper bound strictly toward V*_mono without ever building the monolithic state space.</para>
+/// <para>When <c>uncontrollableWeights</c> is supplied, enabled local uncontrollable events are aggregated using
+/// their normalized weights so online learned probabilities propagate directly into both the local value functions
+/// and the greedy action ranking, with optional warm-starting of local values and multipliers.</para>
 /// </remarks>
 public static class LagrangianMdpSolver
 {
+    private const int WaitAction = -2;
+
     /// <summary>Solves the Lagrangian dual for a modular scheduling problem.</summary>
-    public static LagrangianMdpSolution Solve(IModularSchedulingProblem problem, LagrangianMdpConfig? config = null) =>
-        Solve(ModularMdpDecomposition.FromProblem(problem), config);
+    public static LagrangianMdpSolution Solve(
+        IModularSchedulingProblem problem,
+        LagrangianMdpConfig? config = null,
+        double[]? uncontrollableWeights = null,
+        double[][]? initialLocalValues = null,
+        double[][]? initialMultipliers = null) =>
+        Solve(ModularMdpDecomposition.FromProblem(problem), config, uncontrollableWeights, initialLocalValues, initialMultipliers);
 
     /// <summary>Solves the Lagrangian dual for an extracted modular MDP decomposition.</summary>
-    public static LagrangianMdpSolution Solve(ModularMdpDecomposition decomp, LagrangianMdpConfig? config = null)
+    public static LagrangianMdpSolution Solve(
+        ModularMdpDecomposition decomp,
+        LagrangianMdpConfig? config = null,
+        double[]? uncontrollableWeights = null,
+        double[][]? initialLocalValues = null,
+        double[][]? initialMultipliers = null)
     {
         ArgumentNullException.ThrowIfNull(decomp);
         config ??= new LagrangianMdpConfig();
@@ -110,6 +135,24 @@ public static class LagrangianMdpSolver
         double gamma = config.Gamma;
         int m = decomp.Modules.Length;
         int numEvents = decomp.Events.Length;
+
+        double[]? weightsCopy = null;
+        if (uncontrollableWeights is not null)
+        {
+            if (uncontrollableWeights.Length != numEvents)
+                throw new ArgumentException(
+                    $"Expected {numEvents} event weights, got {uncontrollableWeights.Length}.",
+                    nameof(uncontrollableWeights));
+            weightsCopy = new double[numEvents];
+            for (int e = 0; e < numEvents; e++)
+            {
+                double w = uncontrollableWeights[e];
+                if (!decomp.IsControllable[e] && (!double.IsFinite(w) || w <= 0))
+                    throw new ArgumentOutOfRangeException(nameof(uncontrollableWeights),
+                        $"Weight for uncontrollable event {decomp.Events[e]} must be finite and positive.");
+                weightsCopy[e] = w;
+            }
+        }
 
         // State relevance weights c_i(s): w0 on initial state s=0, (1-w0) uniform over X_i.
         double w0 = Math.Clamp(config.InitialStateWeight, 0.0, 1.0);
@@ -127,26 +170,61 @@ public static class LagrangianMdpSolver
         var externalEvents = new int[m][];
         var localEventIds = new int[m][][];
         var localEventNext = new int[m][][];
+        var localCtrlIds = new int[m][][];
+        var localCtrlNext = new int[m][][];
+        var localUnctrlIds = new int[m][][];
+        var localUnctrlNext = new int[m][][];
         for (int i = 0; i < m; i++)
         {
             var mod = decomp.Modules[i];
             externalEvents[i] = Enumerable.Range(0, numEvents).Where(e => !mod.InAlphabet[e]).ToArray();
             localEventIds[i] = new int[mod.StateCount][];
             localEventNext[i] = new int[mod.StateCount][];
+            localCtrlIds[i] = new int[mod.StateCount][];
+            localCtrlNext[i] = new int[mod.StateCount][];
+            localUnctrlIds[i] = new int[mod.StateCount][];
+            localUnctrlNext[i] = new int[mod.StateCount][];
             for (int s = 0; s < mod.StateCount; s++)
             {
                 var row = mod.Transitions[s];
                 var eids = new int[row.Count];
                 var nxts = new int[row.Count];
+                int ctrlCount = 0;
                 int k = 0;
                 foreach (var (eid, nxt) in row)
                 {
                     eids[k] = eid;
                     nxts[k] = nxt;
+                    if (decomp.IsControllable[eid]) ctrlCount++;
                     k++;
                 }
                 localEventIds[i][s] = eids;
                 localEventNext[i][s] = nxts;
+
+                var cIds = new int[ctrlCount];
+                var cNxt = new int[ctrlCount];
+                var uIds = new int[row.Count - ctrlCount];
+                var uNxt = new int[row.Count - ctrlCount];
+                int ci = 0, ui = 0;
+                for (int j = 0; j < eids.Length; j++)
+                {
+                    if (decomp.IsControllable[eids[j]])
+                    {
+                        cIds[ci] = eids[j];
+                        cNxt[ci] = nxts[j];
+                        ci++;
+                    }
+                    else
+                    {
+                        uIds[ui] = eids[j];
+                        uNxt[ui] = nxts[j];
+                        ui++;
+                    }
+                }
+                localCtrlIds[i][s] = cIds;
+                localCtrlNext[i][s] = cNxt;
+                localUnctrlIds[i][s] = uIds;
+                localUnctrlNext[i][s] = uNxt;
             }
         }
 
@@ -167,6 +245,32 @@ public static class LagrangianMdpSolver
             localPolicy[i] = new int[decomp.Modules[i].StateCount];
             localNext[i] = new int[decomp.Modules[i].StateCount];
             subgrad[i] = new double[numEvents];
+
+            if (initialLocalValues is not null)
+            {
+                if (initialLocalValues.Length != m || initialLocalValues[i].Length != localV[i].Length)
+                    throw new ArgumentException("Initial local values dimensions do not match decomposition.", nameof(initialLocalValues));
+                Array.Copy(initialLocalValues[i], localV[i], localV[i].Length);
+            }
+
+            if (initialMultipliers is not null)
+            {
+                if (initialMultipliers.Length != m || initialMultipliers[i].Length != numEvents)
+                    throw new ArgumentException("Initial multipliers dimensions do not match decomposition.", nameof(initialMultipliers));
+                Array.Copy(initialMultipliers[i], lambda[i], numEvents);
+            }
+        }
+
+        // Enforce exact zero-sum on initial multipliers if warm-started.
+        if (initialMultipliers is not null && m > 0)
+        {
+            for (int e = 0; e < numEvents; e++)
+            {
+                double meanL = 0;
+                for (int i = 0; i < m; i++) meanL += lambda[i][e];
+                meanL /= m;
+                for (int i = 0; i < m; i++) lambda[i][e] -= meanL;
+            }
         }
 
         double uncoordinatedUb = 0;
@@ -176,6 +280,7 @@ public static class LagrangianMdpSolver
 
         int maxIter = m <= 1 ? 1 : Math.Max(1, config.MaxSubgradientIterations);
         int executedIter = 0;
+        int totalLocalSweeps = 0;
 
         for (int iter = 0; iter < maxIter; iter++)
         {
@@ -185,17 +290,32 @@ public static class LagrangianMdpSolver
 
             for (int i = 0; i < m; i++)
             {
-                SolveLocalMdp(
-                    decomp.Modules[i],
-                    localEventIds[i],
-                    localEventNext[i],
-                    externalEvents[i],
-                    lambda[i],
-                    gamma,
-                    config.LocalValueTolerance,
-                    localV[i],
-                    localPolicy[i],
-                    localNext[i]);
+                totalLocalSweeps += weightsCopy is null
+                    ? SolveLocalMdp(
+                        decomp.Modules[i],
+                        localEventIds[i],
+                        localEventNext[i],
+                        externalEvents[i],
+                        lambda[i],
+                        gamma,
+                        config.LocalValueTolerance,
+                        localV[i],
+                        localPolicy[i],
+                        localNext[i])
+                    : SolveWeightedLocalMdp(
+                        decomp.Modules[i],
+                        localCtrlIds[i],
+                        localCtrlNext[i],
+                        localUnctrlIds[i],
+                        localUnctrlNext[i],
+                        externalEvents[i],
+                        lambda[i],
+                        weightsCopy,
+                        gamma,
+                        config.LocalValueTolerance,
+                        localV[i],
+                        localPolicy[i],
+                        localNext[i]);
 
                 ubX0 += localV[i][0];
                 var wi = stateWeights[i];
@@ -209,7 +329,7 @@ public static class LagrangianMdpSolver
                 initialDualObj = dualObj;
             }
 
-            // Track the best solution improving the dual objective (and never worse than L(0) at x_0).
+            // Track the best solution improving the dual objective (and never worse than initial ub at x_0).
             if (dualObj < bestDualObj && ubX0 <= uncoordinatedUb + 1e-9)
             {
                 bestDualObj = dualObj;
@@ -232,6 +352,9 @@ public static class LagrangianMdpSolver
                     stateWeights[i],
                     localPolicy[i],
                     localNext[i],
+                    weightsCopy is null ? null : localUnctrlIds[i],
+                    weightsCopy is null ? null : localUnctrlNext[i],
+                    weightsCopy,
                     gamma,
                     subgrad[i]);
             }
@@ -281,10 +404,12 @@ public static class LagrangianMdpSolver
             bestDualObj,
             initialDualObj,
             executedIter,
-            timer.Elapsed.TotalMilliseconds);
+            timer.Elapsed.TotalMilliseconds,
+            totalLocalSweeps,
+            weightsCopy);
     }
 
-    private static void SolveLocalMdp(
+    private static int SolveLocalMdp(
         LocalSupervisorMdp mod,
         int[][] eventIds,
         int[][] eventNext,
@@ -318,9 +443,11 @@ public static class LagrangianMdpSolver
         // Gauss-Seidel Value Iteration with analytical self-loop acceleration.
         const int maxSweeps = 5000;
         double invOneMinusGamma = 1.0 / (1.0 - gamma);
+        int sweeps = 0;
 
         for (int sweep = 0; sweep < maxSweeps; sweep++)
         {
+            sweeps++;
             double maxDiff = 0;
             for (int s = 0; s < n; s++)
             {
@@ -369,12 +496,134 @@ public static class LagrangianMdpSolver
             if (maxDiff <= tol * (1.0 - gamma))
                 break;
         }
+        return sweeps;
+    }
+
+    private static int SolveWeightedLocalMdp(
+        LocalSupervisorMdp mod,
+        int[][] ctrlIds,
+        int[][] ctrlNext,
+        int[][] unctrlIds,
+        int[][] unctrlNext,
+        int[] extEvents,
+        double[] lambdaI,
+        double[] uncontrollableWeights,
+        double gamma,
+        double tol,
+        double[] v,
+        int[] policyEvent,
+        int[] policyNext)
+    {
+        int n = mod.StateCount;
+        var rewards = mod.Rewards;
+
+        bool hasExt = extEvents.Length > 0;
+        int bestExtEvent = -1;
+        double bestExtLambda = double.NegativeInfinity;
+        if (hasExt)
+        {
+            for (int k = 0; k < extEvents.Length; k++)
+            {
+                int e = extEvents[k];
+                if (lambdaI[e] > bestExtLambda)
+                {
+                    bestExtLambda = lambdaI[e];
+                    bestExtEvent = e;
+                }
+            }
+        }
+
+        const int maxSweeps = 5000;
+        double invOneMinusGamma = 1.0 / (1.0 - gamma);
+        int sweeps = 0;
+
+        for (int sweep = 0; sweep < maxSweeps; sweep++)
+        {
+            sweeps++;
+            double maxDiff = 0;
+            for (int s = 0; s < n; s++)
+            {
+                double best = double.NegativeInfinity;
+                int bestE = -1;
+                int bestNxt = s;
+
+                var cIds = ctrlIds[s];
+                var cNxt = ctrlNext[s];
+                for (int k = 0; k < cIds.Length; k++)
+                {
+                    int e = cIds[k];
+                    int nxt = cNxt[k];
+                    double val = rewards[nxt] + lambdaI[e] + gamma * v[nxt];
+                    if (val > best)
+                    {
+                        best = val;
+                        bestE = e;
+                        bestNxt = nxt;
+                    }
+                }
+
+                var uIds = unctrlIds[s];
+                var uNxt = unctrlNext[s];
+                if (uIds.Length > 0)
+                {
+                    double wSum = 0;
+                    double wTotal = 0;
+                    for (int k = 0; k < uIds.Length; k++)
+                    {
+                        int e = uIds[k];
+                        int nxt = uNxt[k];
+                        double w = uncontrollableWeights[e];
+                        wSum += w * (rewards[nxt] + lambdaI[e] + gamma * v[nxt]);
+                        wTotal += w;
+                    }
+                    if (wTotal > 0)
+                    {
+                        double waitVal = wSum / wTotal;
+                        if (waitVal > best)
+                        {
+                            best = waitVal;
+                            bestE = WaitAction;
+                            bestNxt = s;
+                        }
+                    }
+                }
+
+                if (hasExt)
+                {
+                    double extStay = rewards[s] + bestExtLambda + gamma * v[s];
+                    double extClosed = (rewards[s] + bestExtLambda) * invOneMinusGamma;
+                    double extVal = Math.Max(extStay, extClosed);
+                    if (extVal > best)
+                    {
+                        best = extVal;
+                        bestE = bestExtEvent;
+                        bestNxt = s;
+                    }
+                }
+
+                if (double.IsNegativeInfinity(best))
+                    best = 0;
+
+                double diff = Math.Abs(best - v[s]);
+                if (diff > maxDiff) maxDiff = diff;
+                v[s] = best;
+                policyEvent[s] = bestE;
+                policyNext[s] = bestNxt;
+            }
+
+            if (maxDiff <= tol * (1.0 - gamma))
+                break;
+        }
+        return sweeps;
     }
 
     private static void ComputeOccupancySubgradient(
         double[] c,
         int[] policyEvent,
         int[] policyNext,
+        int[][]? unctrlIds,
+        int[][]? unctrlNext,
+        double[]? uncontrollableWeights,
         double gamma,
         double[] subgradI)
     {
@@ -389,8 +638,24 @@ public static class LagrangianMdpSolver
             Array.Copy(c, nextD, n);
             for (int s = 0; s < n; s++)
             {
-                if (policyEvent[s] >= 0)
+                int pe = policyEvent[s];
+                if (pe >= 0)
+                {
                     nextD[policyNext[s]] += gamma * d[s];
+                }
+                else if (pe == WaitAction && unctrlIds is not null && unctrlNext is not null && uncontrollableWeights is not null)
+                {
+                    var uIds = unctrlIds[s];
+                    var uNxt = unctrlNext[s];
+                    double wTotal = 0;
+                    for (int k = 0; k < uIds.Length; k++) wTotal += uncontrollableWeights[uIds[k]];
+                    if (wTotal > 0)
+                    {
+                        double invW = 1.0 / wTotal;
+                        for (int k = 0; k < uIds.Length; k++)
+                            nextD[uNxt[k]] += gamma * d[s] * uncontrollableWeights[uIds[k]] * invW;
+                    }
+                }
             }
             double maxDiff = 0;
             for (int s = 0; s < n; s++)
@@ -407,7 +672,21 @@ public static class LagrangianMdpSolver
         {
             int e = policyEvent[s];
             if (e >= 0)
+            {
                 subgradI[e] += d[s];
+            }
+            else if (e == WaitAction && unctrlIds is not null && uncontrollableWeights is not null)
+            {
+                var uIds = unctrlIds[s];
+                double wTotal = 0;
+                for (int k = 0; k < uIds.Length; k++) wTotal += uncontrollableWeights[uIds[k]];
+                if (wTotal > 0)
+                {
+                    double invW = 1.0 / wTotal;
+                    for (int k = 0; k < uIds.Length; k++)
+                        subgradI[uIds[k]] += d[s] * uncontrollableWeights[uIds[k]] * invW;
+                }
+            }
         }
     }
 }

@@ -364,9 +364,17 @@ public sealed class ModularMdpDecomposition
         return sum;
     }
 
+    /// <summary>Looks up the global event id for an event, if present in the decomposition alphabet.</summary>
+    public bool TryGetEventId(AbstractEvent ev, out int eventId) => _eventIds.TryGetValue(ev, out eventId);
+
     /// <summary>Evaluates the exact 1-step greedy Q(x, a) over the enabled intersection Γ(x) = ∩ Γ_i(x_i),
-    /// using the exact uniform average over enabled uncontrollable events Γ(x) ∩ Σ_u.</summary>
-    public (AbstractEvent Event, double Value)[] RankGreedyActions(ModularState state, double[][] weights, double gamma)
+    /// weighting enabled uncontrollable events Γ(x) ∩ Σ_u uniformly (when <paramref name="uncontrollableWeights"/> is null)
+    /// or proportionally to <paramref name="uncontrollableWeights"/>.</summary>
+    public (AbstractEvent Event, double Value)[] RankGreedyActions(
+        ModularState state,
+        double[][] weights,
+        double gamma,
+        double[]? uncontrollableWeights = null)
     {
         var idx = StateIndices(state);
         var enabled = _problem.GetEnabledEvents(state);
@@ -389,16 +397,17 @@ public sealed class ModularMdpDecomposition
         if (uncontrollable.Count > 0)
         {
             double sumU = 0;
-            int countU = 0;
+            double totalW = 0;
             foreach (var ev in uncontrollable)
             {
                 if (!_eventIds.TryGetValue(ev, out int eid)) continue;
-                sumU += TransitionValue(idx, eid, weights, gamma);
-                countU++;
+                double w = uncontrollableWeights is null ? 1.0 : uncontrollableWeights[eid];
+                sumU += w * TransitionValue(idx, eid, weights, gamma);
+                totalW += w;
             }
-            if (countU > 0)
+            if (totalW > 0)
             {
-                double avgU = sumU / countU;
+                double avgU = sumU / totalW;
                 foreach (var ev in uncontrollable)
                     result.Add((ev, avgU));
             }
