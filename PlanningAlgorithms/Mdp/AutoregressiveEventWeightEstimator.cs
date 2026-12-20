@@ -161,6 +161,103 @@ public sealed class AutoregressiveEventWeightEstimator
         return map;
     }
 
+/// <summary>
+    /// Computes absolute continuous-time hazard rates <c>lambda_e = 1 / d_e</c> (<c>time^-1</c>) for every event,
+    /// combining online EWMA duration estimates and/or competing-risks race log-weights with nominal fallback durations.
+    /// </summary>
+    public double[] GetEstimatedRates(double[] nominalDurations, double minDuration = 1e-6)
+    {
+        ArgumentNullException.ThrowIfNull(nominalDurations);
+        if (nominalDurations.Length != _events.Length)
+            throw new ArgumentException(
+                $"Expected {_events.Length} nominal durations, got {nominalDurations.Length}.",
+                nameof(nominalDurations));
+        if (!double.IsFinite(minDuration) || minDuration <= 0)
+            throw new ArgumentOutOfRangeException(nameof(minDuration), "Minimum duration must be finite and positive.");
+
+        var rates = new double[_events.Length];
+        if (_uncontrollableIds.Length == 0) return rates;
+
+        double minRate = 1e-6;
+        double maxRate = 1.0 / minDuration;
+
+        // Compute effective per-event duration estimate (falling back to nominal duration if unobserved).
+        var effRate = new double[_events.Length];
+        double logRateSum = 0;
+        foreach (int e in _uncontrollableIds)
+        {
+            double nom = double.IsFinite(nominalDurations[e]) && nominalDurations[e] > 0
+                ? Math.Max(minDuration, nominalDurations[e])
+                : 1.0;
+            double dur = !double.IsNaN(_ewmaDuration[e])
+                ? Math.Max(minDuration, _ewmaDuration[e])
+                : nom;
+            double r = Math.Clamp(1.0 / dur, minRate, maxRate);
+            effRate[e] = r;
+            logRateSum += Math.Log(r);
+        }
+
+        double meanLogRate = logRateSum / _uncontrollableIds.Length;
+        double geoMeanRate = Math.Exp(meanLogRate);
+
+        if (_config.Mode == WeightUpdateMode.DurationEwma)
+        {
+            foreach (int e in _uncontrollableIds)
+                rates[e] = effRate[e];
+            return rates;
+        }
+
+        if (_config.Mode == WeightUpdateMode.CompetingRisksRace)
+        {
+            foreach (int e in _uncontrollableIds)
+                rates[e] = Math.Clamp(geoMeanRate * _weights[e], minRate, maxRate);
+            return rates;
+        }
+
+        // Hybrid: geometric blend in log-rate space preserving absolute time scale.
+        double blend = _config.HybridDurationWeight;
+        foreach (int e in _uncontrollableIds)
+        {
+            double logDurRate = Math.Log(effRate[e]);
+            double logRaceRate = meanLogRate + _theta[e];
+            rates[e] = Math.Clamp(Math.Exp(blend * logDurRate + (1.0 - blend) * logRaceRate), minRate, maxRate);
+        }
+        return rates;
+    }
+
+    /// <summary>Computes the maximum relative change between two uncontrollable hazard rate vectors.</summary>
+    public double MaxRelativeRateChange(double[] currentRates, double[] previousRates)
+    {
+        ArgumentNullException.ThrowIfNull(currentRates);
+        ArgumentNullException.ThrowIfNull(previousRates);
+        double max = 0;
+        foreach (int e in _uncontrollableIds)
+        {
+            double prev = previousRates[e];
+            double rel = Math.Abs(currentRates[e] - prev) / Math.Max(1e-9, prev);
+            if (rel > max) max = rel;
+        }
+        return max;
+    }
+
+    /// <summary>Returns true when absolute hazard rate drift justifies warm-start SMDP replanning.</summary>
+    public bool ShouldReplanForRates(double[] currentRates, double[] lastReplanRates, out double maxRelativeShift)
+    {
+        maxRelativeShift = MaxRelativeRateChange(currentRates, lastReplanRates);
+        if (_observationsSinceReplan < _config.MinObservationsBetweenReplans)
+            return false;
+
+        if (maxRelativeShift >= _config.ReplanThreshold)
+            return true;
+
+        if (_config.MaxObservationsBetweenReplans > 0 &&
+            _observationsSinceReplan >= _config.MaxObservationsBetweenReplans &&
+            maxRelativeShift > 1e-6)
+            return true;
+
+        return false;
+    }
+
     /// <summary>Returns the EWMA duration estimate for an event, or NaN if unobserved.</summary>
     public double GetEstimatedDuration(int eventId) => _ewmaDuration[eventId];
 

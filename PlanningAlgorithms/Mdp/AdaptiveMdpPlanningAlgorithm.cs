@@ -368,7 +368,7 @@ public static class AdaptiveTimedSequenceGeneration
     private static bool ControllablesDone(Restriction remaining) =>
         remaining.Counts.All(pair => !pair.Key.IsControllable || pair.Value == 0);
 
-    private static (TimedSequence Sequence, double Makespan, int UncontrollableCount) RunTimedLoop<TState>(
+    internal static (TimedSequence Sequence, double Makespan, int UncontrollableCount) RunTimedLoop<TState>(
         TState initial,
         TState target,
         Scheduler initialScheduler,

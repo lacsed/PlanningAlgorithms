@@ -54,6 +54,10 @@ internal static class AlgorithmRegistry
             ["lagrangian"] = o => new LagrangianMdpAlgorithm(new LagrangianMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma)),
         ["amdp"] = o => new AdaptiveMdpPlanningAlgorithm(new AdaptiveMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma, UseModularLagrangian: o.UseModularSupervisors)),
         ["adaptive-mdp"] = o => new AdaptiveMdpPlanningAlgorithm(new AdaptiveMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma, UseModularLagrangian: o.UseModularSupervisors)),
+        ["smdp"] = o => new SemiMdpPlanningAlgorithm(new SemiMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma, Adaptive: false, UseModularLagrangian: o.UseModularSupervisors)),
+        ["semi-mdp"] = o => new SemiMdpPlanningAlgorithm(new SemiMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma, Adaptive: false, UseModularLagrangian: o.UseModularSupervisors)),
+        ["asmdp"] = o => new SemiMdpPlanningAlgorithm(new SemiMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma, Adaptive: true, UseModularLagrangian: o.UseModularSupervisors)),
+        ["adaptive-smdp"] = o => new SemiMdpPlanningAlgorithm(new SemiMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma, Adaptive: true, UseModularLagrangian: o.UseModularSupervisors)),
         ["dmpsc"] = o => new DecentralizedConsensusMdpAlgorithm(new DecentralizedConsensusConfig(Episodes: o.Episodes, DiscountFactor: o.Gamma, MaxConsensusIterations: o.ConsensusRounds, UseModularSupervisors: o.UseModularSupervisors || true, Seed: o.Seed))
     };
 

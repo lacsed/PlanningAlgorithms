@@ -12,7 +12,9 @@ internal static class Program
             ? ModularMdpBenchmark.Run(args, Console.Out)
             : args.Contains("--adaptive-mdp-benchmark")
                 ? AdaptiveMdpBenchmark.Run(args, Console.Out)
-                : BenchmarkRunner.Run(args, Console.Out, Console.Error);
+                : args.Contains("--smdp-benchmark")
+                    ? SemiMdpBenchmark.Run(args, Console.Out)
+                    : BenchmarkRunner.Run(args, Console.Out, Console.Error);
 }
 
 internal sealed class BenchmarkOptions
