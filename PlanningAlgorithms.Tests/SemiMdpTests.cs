@@ -240,4 +240,32 @@ public sealed class SemiMdpTests
         public object InitialState => initial;
         public IEnumerable<(object State, double Reward, IReadOnlyList<(AbstractEvent Event, object Next)> Transitions)> Explore() => states;
     }
+
+    [Fact]
+    public void WarmStart_MatchesColdStartMakespan_AndReducesReplanSweepsOnFmsRegimeShift()
+    {
+        var fms = new FlexibleManufacturingSystem();
+        var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
+        Func<AbstractEvent, int, float> shift = (ev, obs) =>
+            (obs >= 40 && (ev.ToString() == "42" || ev.ToString() == "52" || ev.ToString() == "54")) ? 95f : -1f;
+
+        var cold = SemiMdpTimedSequenceGeneration.RunMonolithic(
+            fms, 10,
+            new SemiMdpConfig(Gamma: 0.7, Adaptive: true, UseWarmStart: false,
+                WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
+            dynamicDurationOverride: shift, prebuiltModel: model);
+
+        var warm = SemiMdpTimedSequenceGeneration.RunMonolithic(
+            fms, 10,
+            new SemiMdpConfig(Gamma: 0.7, Adaptive: true, UseWarmStart: true,
+                WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
+            dynamicDurationOverride: shift, prebuiltModel: model);
+
+        Assert.True(cold.Sequence.Completed);
+        Assert.True(warm.Sequence.Completed);
+        Assert.Equal(cold.Makespan, warm.Makespan, precision: 6);
+        Assert.Equal(cold.ReplanCount, warm.ReplanCount);
+        Assert.True(warm.ReplanCount > 0);
+        Assert.True(warm.AverageWarmStartIterations < cold.AverageWarmStartIterations);
+    }
 }

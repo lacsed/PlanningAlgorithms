@@ -17,6 +17,11 @@ internal static class SemiMdpBenchmark
     {
         int batch = ReadInt(args, "--batch", 2);
         double gamma = ReadDouble(args, "--gamma", ModifiedValueIterationSolver.DefaultGamma);
+        if (args.Contains("--paper-eval"))
+        {
+            RunPaperEval(output, gamma);
+            return 0;
+        }
 
         output.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"=== Continuous-Time Semi-MDP (SMDP) Benchmark (gamma = {gamma:0.##}) ==="));
@@ -66,7 +71,7 @@ internal static class SemiMdpBenchmark
             var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(problem));
 
             var staticMviSol = ModifiedValueIterationSolver.Solve(model, gamma, tolerance: 1e-10);
-            var (_, staticMviMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+            var (staticMviSeq, staticMviMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
                 problem,
                 batch,
                 s =>
@@ -74,6 +79,7 @@ internal static class SemiMdpBenchmark
                     if (!model.TryGetIndex(s, out int idx)) return [];
                     return staticMviSol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray();
                 });
+            AssertCompleted(staticMviSeq, name + " StaticMVI");
 
             var amdpDur = AdaptiveTimedSequenceGeneration.RunMonolithic(
                 problem, batch,
@@ -166,7 +172,7 @@ internal static class SemiMdpBenchmark
         // 4. Regime Shift on ITL, batch=15: M2 ('4') degrades 5x at obs>=30
         RunScenario(output, "ITL Regime-Shift (b=15)", () => new IndustrialTransferLine(), 15, gamma,
             durationModel: null, seed: 42,
-            overrideFn: (ev, obs) => (obs >= 30 && ev.ToString() == "4") ? 20f : -1f,
+            overrideFn: (ev, obs) => (obs >= 30 && ev.ToString() == "4") ? 125f : -1f,
             notes: "M2 ('4') degrades 5x at obs>=30");
 
         // 5. Regime Shift on FMS, batch=10: Lathe ('42') & Mill ('52','54') degrade to 95 at obs>=40
@@ -217,7 +223,7 @@ internal static class SemiMdpBenchmark
         var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(problem));
 
         var staticMviSol = ModifiedValueIterationSolver.Solve(model, gamma, tolerance: 1e-10);
-        var (_, staticMviMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+        var (staticMviSeq, staticMviMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
             problem, batch,
             s =>
             {
@@ -225,6 +231,7 @@ internal static class SemiMdpBenchmark
                 return staticMviSol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray();
             },
             durationModel, new Random(seed), overrideFn);
+        AssertCompleted(staticMviSeq, label + " StaticMVI");
 
         var amdpDur = AdaptiveTimedSequenceGeneration.RunMonolithic(
             problem, batch,
@@ -309,7 +316,7 @@ internal static class SemiMdpBenchmark
         for (int ep = 0; ep < episodes; ep++)
         {
             int seed = 100 + ep;
-            var (_, mkStaticMvi) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+            var (seqStaticMvi, mkStaticMvi) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
                 problem, batch,
                 s =>
                 {
@@ -317,6 +324,7 @@ internal static class SemiMdpBenchmark
                     return staticMviSol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray();
                 },
                 durationModel, new Random(seed));
+            AssertCompleted(seqStaticMvi, label + " StaticMVI");
             sumStaticMvi += mkStaticMvi;
 
             var amdpRun = AdaptiveTimedSequenceGeneration.RunMonolithic(
@@ -403,5 +411,273 @@ internal static class SemiMdpBenchmark
             if (args[i] == flag && double.TryParse(args[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double v) && v > 0 && v < 1)
                 return v;
         return fallback;
+    }
+
+    private static void AssertCompleted(TimedSequence seq, string context)
+    {
+        if (!seq.Completed)
+            throw new InvalidOperationException($"Schedule did not complete for {context}.");
+    }
+
+    private static void RunPaperEval(TextWriter output, double gamma)
+    {
+        output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"=== SMDP Paper Evaluation (gamma = {gamma:0.##}) ==="));
+        output.WriteLine();
+
+        // A. Corrected ITL Regime-Shift (b=15, M2 '4': 25 -> 125 at obs >= 30)
+        output.WriteLine("--- A. Corrected ITL 5x Slowdown (b=15, M2 '4': 25 -> 125 at obs >= 30) ---");
+        RunScenario(output, "ITL Regime-Shift (b=15)", () => new IndustrialTransferLine(), 15, gamma,
+            durationModel: null, seed: 42,
+            overrideFn: (ev, obs) => (obs >= 30 && ev.ToString() == "4") ? 125f : -1f,
+            notes: "M2 ('4') degrades 5x (25->125) at obs>=30");
+
+        var itl = new IndustrialTransferLine();
+        var itlModel = SctMdpModel.FromSystem(new MonolithicLogicalSystem(itl));
+        var itlShiftDur = SemiMdpTimedSequenceGeneration.RunMonolithic(
+            itl, 15,
+            new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
+            dynamicDurationOverride: (ev, obs) => (obs >= 30 && ev.ToString() == "4") ? 125f : -1f,
+            prebuiltModel: itlModel);
+        AssertCompleted(itlShiftDur.Sequence, "ITL Regime-Shift Dur");
+        var ev4 = itl.Events.First(e => e.ToString() == "4");
+        var ev2 = itl.Events.First(e => e.ToString() == "2");
+        double lastPolicyRate4 = itlShiftDur.FinalMonolithicSolution!.UncontrollableRates[Array.IndexOf(itlModel.Events, ev4)];
+        output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"ITL shift details: final est lambda('4')={itlShiftDur.FinalRates[ev4]:F6}, last-solved policy lambda('4')={lastPolicyRate4:F6}, ratio={itlShiftDur.FinalRates[ev2] / itlShiftDur.FinalRates[ev4]:F4}x, replans={itlShiftDur.ReplanCount}"));
+        output.WriteLine();
+
+        // B. Factor Ablation on FMS (b=2, 10) and ParametricFms (b=2, 10)
+        output.WriteLine("--- B. Factor Ablation (Nominal Durations, Completion Asserted) ---");
+        output.WriteLine("| Variant | FMS b=2 | FMS b=10 | PFMS b=2 | PFMS b=10 |");
+        output.WriteLine("|---|---:|---:|---:|---:|");
+
+        var fms = new FlexibleManufacturingSystem();
+        var fmsModel = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
+        var pfms = new ParametricFms(3, 1, 2, true);
+        var pfmsModel = SctMdpModel.FromSystem(new MonolithicLogicalSystem(pfms));
+
+        double RunStaticMvi(ISchedulingProblem p, SctMdpModel m, int b, double g, double tol, double[]? weights = null)
+        {
+            var sol = ModifiedValueIterationSolver.Solve(m, g, tolerance: tol, uncontrollableWeights: weights);
+            var (seq, mk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+                p, b, s => m.TryGetIndex(s, out int idx) ? sol.RankedActions(idx).Select(r => (m.Events[r.EventId], r.Value)).ToArray() : []);
+            AssertCompleted(seq, $"StaticMVI {p.GetType().Name} b={b}");
+            return mk;
+        }
+
+        double[] NominalWeights(ISchedulingProblem p, SctMdpModel m)
+        {
+            var durs = SemiMdpValueIterationSolver.ExtractNominalDurations(p, m.Events);
+            return SemiMdpValueIterationSolver.RatesFromDurations(durs, m.Events.Select(e => !e.IsControllable).ToArray());
+        }
+
+        double RunAmdp(ISchedulingProblem p, SctMdpModel m, int b, WeightUpdateMode mode)
+        {
+            var r = AdaptiveTimedSequenceGeneration.RunMonolithic(
+                p, b, new AdaptiveMdpConfig(Gamma: gamma, WeightConfig: new AdaptiveWeightConfig(Mode: mode)), prebuiltModel: m);
+            AssertCompleted(r.Sequence, $"AMDP {mode} {p.GetType().Name} b={b}");
+            return r.Makespan;
+        }
+
+        double RunSmdp(ISchedulingProblem p, SctMdpModel m, int b, double g, double gc, bool adaptive, WeightUpdateMode mode, double tol = 1e-6)
+        {
+            var r = SemiMdpTimedSequenceGeneration.RunMonolithic(
+                p, b,
+                new SemiMdpConfig(Gamma: g, ControllableDiscount: gc, Adaptive: adaptive,
+                    WeightConfig: new AdaptiveWeightConfig(Mode: mode), ValueTolerance: tol),
+                prebuiltModel: m);
+            AssertCompleted(r.Sequence, $"SMDP {p.GetType().Name} b={b}");
+            return r.Makespan;
+        }
+
+        var fmsNomW = NominalWeights(fms, fmsModel);
+        var pfmsNomW = NominalWeights(pfms, pfmsModel);
+
+        void AblRow(string name, Func<ISchedulingProblem, SctMdpModel, int, double> fn)
+        {
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"| {name} | {fn(fms, fmsModel, 2):0.##} | {fn(fms, fmsModel, 10):0.##} | {fn(pfms, pfmsModel, 2):0.##} | {fn(pfms, pfmsModel, 10):0.##} |"));
+        }
+
+        AblRow("Static MVI (uniform, tol=1e-10)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-10));
+        AblRow("Static MVI (uniform, tol=1e-6)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-6));
+        AblRow("Static MVI (nominal 1/d weights)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-10, p == fms ? fmsNomW : pfmsNomW));
+        AblRow("AMDP Dur (online)", (p, m, b) => RunAmdp(p, m, b, WeightUpdateMode.DurationEwma));
+        AblRow("Static SMDP (gc=0.7, g=0.7)", (p, m, b) => RunSmdp(p, m, b, gamma, 0.7, false, WeightUpdateMode.DurationEwma));
+        AblRow("Static SMDP (gc=0.9999, g=0.5)", (p, m, b) => RunSmdp(p, m, b, 0.5, 0.9999, false, WeightUpdateMode.DurationEwma));
+        AblRow("Static SMDP (gc=0.9999, g=0.7, tol=1e-6)", (p, m, b) => RunSmdp(p, m, b, 0.7, 0.9999, false, WeightUpdateMode.DurationEwma, 1e-6));
+        AblRow("Static SMDP (gc=0.9999, g=0.7, tol=1e-10)", (p, m, b) => RunSmdp(p, m, b, 0.7, 0.9999, false, WeightUpdateMode.DurationEwma, 1e-10));
+        AblRow("Static SMDP (gc=0.9999, g=0.9)", (p, m, b) => RunSmdp(p, m, b, 0.9, 0.9999, false, WeightUpdateMode.DurationEwma));
+        AblRow("ASMDP Race (online)", (p, m, b) => RunSmdp(p, m, b, gamma, 0.9999, true, WeightUpdateMode.CompetingRisksRace));
+        AblRow("ASMDP Dur (online)", (p, m, b) => RunSmdp(p, m, b, gamma, 0.9999, true, WeightUpdateMode.DurationEwma));
+        AblRow("ASMDP Hyb (online)", (p, m, b) => RunSmdp(p, m, b, gamma, 0.9999, true, WeightUpdateMode.Hybrid));
+        output.WriteLine();
+
+        // C. Matched Counterfactual Warm-Start vs Cold-Start Replanning
+        output.WriteLine("--- C. Matched Counterfactual Warm-Start vs Cold-Start Replanning ---");
+        output.WriteLine("| Scenario | Mode | Replans | Init Cold | Mean Cold Replan | Mean Warm Replan | Matched Red. | Cold Replan ms | Warm Replan ms |");
+        output.WriteLine("|---|---|---:|---:|---:|---:|---:|---:|---:|");
+
+        void MatchedWarm(string label, Func<ISchedulingProblem> factory, int b, WeightUpdateMode mode, Func<AbstractEvent, int, float>? ov = null)
+        {
+            var p = factory();
+            var m = SctMdpModel.FromSystem(new MonolithicLogicalSystem(p));
+            var cold = SemiMdpTimedSequenceGeneration.RunMonolithic(
+                p, b, new SemiMdpConfig(Gamma: gamma, Adaptive: true, UseWarmStart: false, WeightConfig: new AdaptiveWeightConfig(Mode: mode)),
+                dynamicDurationOverride: ov, prebuiltModel: m);
+            var warm = SemiMdpTimedSequenceGeneration.RunMonolithic(
+                p, b, new SemiMdpConfig(Gamma: gamma, Adaptive: true, UseWarmStart: true, WeightConfig: new AdaptiveWeightConfig(Mode: mode)),
+                dynamicDurationOverride: ov, prebuiltModel: m);
+            AssertCompleted(cold.Sequence, label + " cold");
+            AssertCompleted(warm.Sequence, label + " warm");
+            if (Math.Abs(cold.Makespan - warm.Makespan) > 1e-6 || cold.ReplanCount != warm.ReplanCount)
+                throw new InvalidOperationException($"Matched warm/cold mismatch on {label}");
+            double red = cold.AverageWarmStartIterations > 0
+                ? 100.0 * (cold.AverageWarmStartIterations - warm.AverageWarmStartIterations) / cold.AverageWarmStartIterations
+                : 0.0;
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"| {label} | {mode} | {warm.ReplanCount} | {warm.ColdStartIterations} | {cold.AverageWarmStartIterations:F1} | {warm.AverageWarmStartIterations:F1} | -{red:F1}% | {cold.ReplanMilliseconds:F1} | {warm.ReplanMilliseconds:F1} |"));
+        }
+
+        MatchedWarm("FMS (b=10)", () => new FlexibleManufacturingSystem(), 10, WeightUpdateMode.Hybrid);
+        MatchedWarm("FMS Regime-Shift (b=10)", () => new FlexibleManufacturingSystem(), 10, WeightUpdateMode.DurationEwma,
+            (ev, obs) => (obs >= 40 && (ev.ToString() == "42" || ev.ToString() == "52" || ev.ToString() == "54")) ? 95f : -1f);
+        MatchedWarm("ITL Regime-Shift (b=15)", () => new IndustrialTransferLine(), 15, WeightUpdateMode.DurationEwma,
+            (ev, obs) => (obs >= 30 && ev.ToString() == "4") ? 125f : -1f);
+        MatchedWarm("ITL Hetero (b=10)", () => new IndustrialTransferLine(), 10, WeightUpdateMode.DurationEwma,
+            (ev, _) => ev.ToString() switch { "2" => 25f, "4" => 1f, "6" => 15f, "8" => 15f, _ => -1f });
+        MatchedWarm("ITL Hetero (b=10)", () => new IndustrialTransferLine(), 10, WeightUpdateMode.Hybrid,
+            (ev, _) => ev.ToString() switch { "2" => 25f, "4" => 1f, "6" => 15f, "8" => 15f, _ => -1f });
+        MatchedWarm("ParametricFms Hetero (b=10)", () => new ParametricFms(3, 1, 2, true), 10, WeightUpdateMode.DurationEwma,
+            (ev, _) => ev.ToString() switch { "p1_m1_e" => 24f, "p1_m3_e" => 1f, _ => -1f });
+        MatchedWarm("FourMachine2B (b=10)", () => new FourMachineTwoBufferSystem(), 10, WeightUpdateMode.Hybrid);
+        output.WriteLine();
+
+        // D. Independent 30-Seed Monte Carlo Evaluation (fresh estimator & cold start per episode)
+        output.WriteLine("--- D. Independent 30-Seed Monte Carlo (Fresh Estimator per Episode, TruncatedNormal sigma=0.35 on [0.2, 3.0]) ---");
+        RunIndependentMc(output, "ITL MC30 (b=10)", () => new IndustrialTransferLine(), 10, gamma, 30);
+        RunIndependentMc(output, "Agv(5) MC30 (b=6)", () => new AgvTransferSystem(5, true), 6, gamma, 30);
+        RunIndependentMc(output, "FMS MC30 (b=4)", () => new FlexibleManufacturingSystem(), 4, gamma, 30);
+    }
+
+    private static void RunIndependentMc(
+        TextWriter output,
+        string label,
+        Func<ISchedulingProblem> factory,
+        int batch,
+        double gamma,
+        int nSeeds)
+    {
+        var problem = factory();
+        var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(problem));
+        var dm = new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f);
+        var staticMviSol = ModifiedValueIterationSolver.Solve(model, gamma, tolerance: 1e-10);
+        var nomRates = SemiMdpValueIterationSolver.RatesFromDurations(
+            SemiMdpValueIterationSolver.ExtractNominalDurations(problem, model.Events), model.Events.Select(e => !e.IsControllable).ToArray());
+        var staticWeightedMviSol = ModifiedValueIterationSolver.Solve(model, gamma, tolerance: 1e-10, uncontrollableWeights: nomRates);
+
+        string[] names = ["Static MVI", "Static W-MVI", "AMDP Dur", "Static SMDP", "ASMDP Race", "ASMDP Dur", "ASMDP Hyb"];
+        var vals = names.Select(_ => new double[nSeeds]).ToArray();
+
+        for (int i = 0; i < nSeeds; i++)
+        {
+            int seed = 100 + i;
+
+            var (s0, m0) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+                problem, batch, s => model.TryGetIndex(s, out int idx) ? staticMviSol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray() : [],
+                dm, new Random(seed));
+            AssertCompleted(s0, $"{label} StaticMVI s={seed}");
+            vals[0][i] = m0;
+
+            var (s1, m1) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+                problem, batch, s => model.TryGetIndex(s, out int idx) ? staticWeightedMviSol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray() : [],
+                dm, new Random(seed));
+            AssertCompleted(s1, $"{label} StaticWMVI s={seed}");
+            vals[1][i] = m1;
+
+            var r2 = AdaptiveTimedSequenceGeneration.RunMonolithic(
+                problem, batch, new AdaptiveMdpConfig(Gamma: gamma, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
+                dm, new Random(seed), prebuiltModel: model);
+            AssertCompleted(r2.Sequence, $"{label} AMDP s={seed}");
+            vals[2][i] = r2.Makespan;
+
+            var r3 = SemiMdpTimedSequenceGeneration.RunMonolithic(
+                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: false),
+                dm, new Random(seed), prebuiltModel: model);
+            AssertCompleted(r3.Sequence, $"{label} StaticSMDP s={seed}");
+            vals[3][i] = r3.Makespan;
+
+            var r4 = SemiMdpTimedSequenceGeneration.RunMonolithic(
+                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.CompetingRisksRace)),
+                dm, new Random(seed), prebuiltModel: model);
+            AssertCompleted(r4.Sequence, $"{label} ASMDPRace s={seed}");
+            vals[4][i] = r4.Makespan;
+
+            var r5 = SemiMdpTimedSequenceGeneration.RunMonolithic(
+                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
+                dm, new Random(seed), prebuiltModel: model);
+            AssertCompleted(r5.Sequence, $"{label} ASMDPDur s={seed}");
+            vals[5][i] = r5.Makespan;
+
+            var r6 = SemiMdpTimedSequenceGeneration.RunMonolithic(
+                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.Hybrid)),
+                dm, new Random(seed), prebuiltModel: model);
+            AssertCompleted(r6.Sequence, $"{label} ASMDPHyb s={seed}");
+            vals[6][i] = r6.Makespan;
+        }
+
+        output.WriteLine($"### {label} (n={nSeeds}, all {nSeeds}/{nSeeds} completed)");
+        output.WriteLine("| Method | Mean +- SD | W/T/L vs MVI | Paired Diff (95% t-CI) | Sign-Test p |");
+        output.WriteLine("|---|---:|---:|---:|---:|");
+
+        // t_{0.975, 29} = 2.04523
+        const double tCrit = 2.04523;
+        for (int m = 0; m < names.Length; m++)
+        {
+            double mean = vals[m].Average();
+            double sd = Math.Sqrt(vals[m].Sum(v => (v - mean) * (v - mean)) / (nSeeds - 1));
+            if (m == 0)
+            {
+                output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"| {names[m]} | {mean:F2} +- {sd:F2} | --- | --- | --- |"));
+                continue;
+            }
+            int wins = 0, ties = 0, losses = 0;
+            var diffs = new double[nSeeds];
+            for (int i = 0; i < nSeeds; i++)
+            {
+                diffs[i] = vals[m][i] - vals[0][i];
+                if (diffs[i] < -1e-6) wins++;
+                else if (diffs[i] > 1e-6) losses++;
+                else ties++;
+            }
+            double dMean = diffs.Average();
+            double dSd = Math.Sqrt(diffs.Sum(d => (d - dMean) * (d - dMean)) / (nSeeds - 1));
+            double half = tCrit * dSd / Math.Sqrt(nSeeds);
+            double pSign = TwoSidedSignTestP(wins, losses);
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"| {names[m]} | {mean:F2} +- {sd:F2} | {wins}/{ties}/{losses} | {dMean:+0.00;-0.00;0.00} [{dMean - half:+0.00;-0.00;0.00}, {dMean + half:+0.00;-0.00;0.00}] | {pSign:F4} |"));
+        }
+        output.WriteLine();
+    }
+
+    private static double TwoSidedSignTestP(int wins, int losses)
+    {
+        int n = wins + losses;
+        if (n == 0) return 1.0;
+        int k = Math.Min(wins, losses);
+        double tail = 0;
+        for (int i = 0; i <= k; i++)
+            tail += BinomialCoeff(n, i) * Math.Pow(0.5, n);
+        return Math.Min(1.0, 2.0 * tail);
+    }
+
+    private static double BinomialCoeff(int n, int k)
+    {
+        double c = 1.0;
+        for (int i = 1; i <= k; i++)
+            c = c * (n - k + i) / i;
+        return c;
     }
 }
