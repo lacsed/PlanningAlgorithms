@@ -95,21 +95,21 @@ public sealed class FactoredLpMdpTests
 
     private static ModularState FindCounterexampleState(FourMachineTwoBufferSystem problem)
     {
-        var seen = new HashSet<ModularState> { problem.InitialModularState };
+        var target = problem.FindState("I", "I", "I", "W", "F", "1");
+        var map = new Dictionary<ModularState, AbstractState> { [problem.InitialModularState] = problem.InitialState };
         var queue = new Queue<ModularState>();
         queue.Enqueue(problem.InitialModularState);
         while (queue.Count > 0)
         {
             var s = queue.Dequeue();
-            var enabled = problem.GetEnabledEvents(s);
-            if (enabled.Any(e => e.ToString() == "a2") &&
-                enabled.Any(e => e.ToString() == "a3") &&
-                enabled.Any(e => e.ToString() == "b4") &&
-                !enabled.Any(e => e.ToString() == "a1"))
-                return s;
-            foreach (var e in enabled)
-                if (problem.TryTransition(s, e, out var next) && next is not null && seen.Add(next))
+            var g = map[s];
+            if (g.Equals(target)) return s;
+            foreach (var e in problem.GetEnabledEvents(s))
+                if (problem.TryTransition(s, e, out var next) && next is not null && !map.ContainsKey(next))
+                {
+                    map[next] = problem.Transitions[g][e];
                     queue.Enqueue(next);
+                }
         }
         throw new InvalidOperationException("Counterexample state not found.");
     }

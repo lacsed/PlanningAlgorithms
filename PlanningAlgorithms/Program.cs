@@ -8,7 +8,9 @@ internal static class Program
 {
     private static int Main(string[] args) => args.Contains("--bisim-benchmark")
         ? BisimulationBenchmark.Run(args, Console.Out)
-        : BenchmarkRunner.Run(args, Console.Out, Console.Error);
+        : args.Contains("--modular-mdp-benchmark")
+            ? ModularMdpBenchmark.Run(args, Console.Out)
+            : BenchmarkRunner.Run(args, Console.Out, Console.Error);
 }
 
 internal sealed class BenchmarkOptions

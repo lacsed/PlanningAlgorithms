@@ -146,6 +146,12 @@ public static class BenchmarkRunner
             "bmdp" or "bisim-mdp" => string.Create(CultureInfo.InvariantCulture,
                 $"BisimulationMDP ({data["Reduction"]}): {data["OriginalStates"]} -> {data["QuotientStates"]} states " +
                 $"(-{data["StateReductionPercent"]:0.##}%), peak={data["PeakStates"]}, gamma={data["Gamma"]:0.##}"),
+            "flp" or "factored-lp" => string.Create(CultureInfo.InvariantCulture,
+                $"FactoredLP: {data["TotalVariables"]} local vars, V_w(x0)={data["InitialUpperBound"]:F4}, " +
+                $"cuts={data["AddedConstraints"]}, rounds={data["CuttingPlaneRounds"]}, gamma={data["Gamma"]:0.##}"),
+            "lag" or "lagrangian" => string.Create(CultureInfo.InvariantCulture,
+                $"LagrangianMDP: {data["TotalVariables"]} local vars, L(0)={data["UncoordinatedUpperBound"]:F4} -> " +
+                $"L(lambda*)={data["OptimizedUpperBound"]:F4}, iters={data["SubgradientIterations"]}, gamma={data["Gamma"]:0.##}"),
             "stochastic" => string.Create(CultureInfo.InvariantCulture,
                 $"Monte Carlo: expected makespan={data["ExpectedMakespan"]:F2}, P95={data["P95Makespan"]:F2}, " +
                 $"worst-case={data["WorstCaseMakespan"]:F2}, stdDev={data["StdDevMakespan"]:F2}"),

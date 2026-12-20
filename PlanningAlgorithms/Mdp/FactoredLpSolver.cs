@@ -134,6 +134,11 @@ public static class FactoredLpSolver
         double gamma = config.Gamma;
         int m = decomp.Modules.Length;
 
+        // Build state-relevance marginals c_i(s) from a distribution alpha(x) supported on
+        // genuinely reachable modular states (guaranteed component-consistent, so the ALP objective
+        // sum_x alpha(x) V_w(x) is strictly bounded below by E_alpha[V*] >= 0 with zero gauge drift).
+        var stateMarginals = ComputeReachableMarginals(decomp, maxSamples: 2048, initialStateWeight: 0.25);
+
         // Gauge fixing: w_i(0) = 0 for i >= 1 eliminates the m - 1 constant-shift degrees of freedom
         // without changing the representable additive value space {sum_i w_i(x_i)}.
         var varId = new int[m][];
@@ -143,7 +148,6 @@ public static class FactoredLpSolver
         {
             int ni = decomp.Modules[i].StateCount;
             varId[i] = new int[ni];
-            double ci = 1.0 / ni;
             for (int s = 0; s < ni; s++)
             {
                 if (i > 0 && s == 0)
@@ -153,7 +157,7 @@ public static class FactoredLpSolver
                 else
                 {
                     varId[i][s] = n++;
-                    cList.Add(ci);
+                    cList.Add(stateMarginals[i][s]);
                 }
             }
         }
@@ -245,6 +249,73 @@ public static class FactoredLpSolver
             totalPivots,
             timer.Elapsed.TotalMilliseconds,
             converged);
+    }
+
+
+    /// <summary>
+    /// Samples reachable modular states by bounded BFS + deterministic random walks from x_0
+    /// and returns the exact per-module marginals c_i(s) = sum_x alpha(x) 1[x_i = s].
+    /// </summary>
+    private static double[][] ComputeReachableMarginals(ModularMdpDecomposition decomp, int maxSamples, double initialStateWeight)
+    {
+        int m = decomp.Modules.Length;
+        var problem = decomp.Problem;
+        var visited = new HashSet<ModularState> { problem.InitialModularState };
+        var samples = new List<int[]> { decomp.StateIndices(problem.InitialModularState) };
+        var queue = new Queue<ModularState>();
+        queue.Enqueue(problem.InitialModularState);
+
+        while (queue.Count > 0 && samples.Count < maxSamples)
+        {
+            var s = queue.Dequeue();
+            foreach (var e in problem.GetEnabledEvents(s))
+            {
+                if (samples.Count >= maxSamples) break;
+                if (problem.TryTransition(s, e, out var next) && next is not null && visited.Add(next))
+                {
+                    samples.Add(decomp.StateIndices(next));
+                    queue.Enqueue(next);
+                }
+            }
+        }
+
+        // Also run a few deterministic random walks to reach deeper states in large systems (e.g. FMS).
+        if (samples.Count == maxSamples)
+        {
+            var rng = new Random(42);
+            var walkSamples = new List<int[]>();
+            for (int w = 0; w < 32; w++)
+            {
+                var cur = problem.InitialModularState;
+                for (int step = 0; step < 64; step++)
+                {
+                    var enabled = problem.GetEnabledEvents(cur).OrderBy(e => e.ToString(), StringComparer.Ordinal).ToArray();
+                    if (enabled.Length == 0) break;
+                    var ev = enabled[rng.Next(enabled.Length)];
+                    if (!problem.TryTransition(cur, ev, out var nxt) || nxt is null) break;
+                    cur = nxt;
+                    walkSamples.Add(decomp.StateIndices(cur));
+                }
+            }
+            samples.AddRange(walkSamples);
+        }
+
+        var marginals = new double[m][];
+        for (int i = 0; i < m; i++)
+            marginals[i] = new double[decomp.Modules[i].StateCount];
+
+        // Weight initialStateWeight on x_0 and (1 - initialStateWeight) uniformly over all sampled reachable states.
+        for (int i = 0; i < m; i++)
+            marginals[i][0] += initialStateWeight;
+
+        double sampleW = (1.0 - initialStateWeight) / samples.Count;
+        foreach (var tup in samples)
+        {
+            for (int i = 0; i < m; i++)
+                marginals[i][tup[i]] += sampleW;
+        }
+
+        return marginals;
     }
 
     private static void ExtractWeights(double[] primalW, int[][] varId, double[][] weights)

@@ -50,6 +50,8 @@ internal static class AlgorithmRegistry
         ["bisim-mdp"] = o => new BisimulationMdpPlanningAlgorithm(new BisimulationMdpConfig { Gamma = o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma }),
             ["flp"] = o => new FactoredLpMdpAlgorithm(new FactoredLpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma)),
             ["factored-lp"] = o => new FactoredLpMdpAlgorithm(new FactoredLpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma)),
+            ["lag"] = o => new LagrangianMdpAlgorithm(new LagrangianMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma)),
+            ["lagrangian"] = o => new LagrangianMdpAlgorithm(new LagrangianMdpConfig(Gamma: o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma)),
         ["dmpsc"] = o => new DecentralizedConsensusMdpAlgorithm(new DecentralizedConsensusConfig(Episodes: o.Episodes, DiscountFactor: o.Gamma, MaxConsensusIterations: o.ConsensusRounds, UseModularSupervisors: o.UseModularSupervisors || true, Seed: o.Seed))
     };
 
