@@ -199,3 +199,13 @@ Based on M. P. Loures, *"Hierarchical UTM via Model Predictive Supervisory Contr
 - **`DecentralizedConsensusMdpAlgorithm` (`--algorithms dmpsc` / `consensus`):** Decentralized adaptive coordination combining supervisor localization (modular local supervisors), local MDPs, and synchronous stochastic consensus (`ConsensusMixingParameter` $\zeta$, `LocalBlendParameter` $\eta$, `MaxConsensusIterations`) under formal supervisory admissibility.
 - **UTM Benchmark (`--problem utm`):** Uses `PlanningDES.Problems.AirspaceCorridorUtm` (heterogeneous UAVs sharing an urban airspace corridor and charging station under mutual exclusion).
 - **CLI flags:** `--horizon <N>`, `--control-horizon <N>`, `--consensus-rounds <N>`.
+
+## Exact MDP bisimulation reduction (SCT-MDP of Daniel Sarsur's thesis)
+
+- **`SctMdpModel`**: Daniel's mapping of a supervisor into an MDP. Controllable events are deterministic actions, the enabled uncontrollable events form one aggregated uniform distribution, and the reward is the number of active tasks.
+- **`ModifiedValueIterationSolver`**: Modified Value Iteration (MVI) with an infinity-norm residual, returning `V*` and every `Q*(x, a)`.
+- **`MdpBisimulationReducer`**: exact MDP bisimulation by partition refinement (Givan, Dean and Greig, 2003). The default mode keeps controllable labels, so `Q*(x, a)` is preserved for every action. `BisimulationMode.LabelAbstracting` forgets labels and preserves only `V*`.
+- **`CompositionalMdpBisimulation`**: reduces each local supervisor by reward-preserving strong bisimulation, composes the results incrementally (reducing again after each step), and applies MDP bisimulation at the end, without building the monolithic supervisor. Shared components are counted once in the reward.
+- **`TimedSequenceGeneration`**: TSG with dynamic truncation. **`LocalModularAdditivePolicy`** reproduces the additive TSG-LM heuristic for comparison.
+- **`FourMachineTwoBufferSystem`**: the 4-machine / 2-buffer counterexample in which TSG-LM disagrees with the monolithic policy.
+- **CLI**: `--algorithms bmdp` (or `bisim-mdp`); add `--modular` for the compositional reduction. `--bisim-benchmark [--batch N] [--gamma g]` prints the verification table.

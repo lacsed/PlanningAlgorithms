@@ -46,6 +46,8 @@ internal static class AlgorithmRegistry
         ["pareto"] = o => new MultiObjectiveParetoPlanner(maxLabelsPerState: o.ParetoLabels),
         ["stochastic"] = _ => new StochasticRobustPlanner(),
         ["mpsc"] = o => new MpscPlanningAlgorithm(new MpscConfig(PredictionHorizon: o.PredictionHorizon, ControlHorizon: o.ControlHorizon, UseModularSupervisors: o.UseModularSupervisors)),
+        ["bmdp"] = o => new BisimulationMdpPlanningAlgorithm(new BisimulationMdpConfig { Gamma = o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma }),
+        ["bisim-mdp"] = o => new BisimulationMdpPlanningAlgorithm(new BisimulationMdpConfig { Gamma = o.Gamma < 1 ? o.Gamma : ModifiedValueIterationSolver.DefaultGamma }),
         ["dmpsc"] = o => new DecentralizedConsensusMdpAlgorithm(new DecentralizedConsensusConfig(Episodes: o.Episodes, DiscountFactor: o.Gamma, MaxConsensusIterations: o.ConsensusRounds, UseModularSupervisors: o.UseModularSupervisors || true, Seed: o.Seed))
     };
 

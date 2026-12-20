@@ -143,6 +143,9 @@ public static class BenchmarkRunner
                 $"Pareto frontier: size={data["ParetoFrontSize"]}, min makespan={data["MinMakespan"]:F2}, " +
                 $"min energy={data["MinEnergy"]:F2}, knee point=({result.Makespan:F2}, {result.TotalEnergy:F2}), " +
                 $"hypervolume={data["Hypervolume"]:F2}"),
+            "bmdp" or "bisim-mdp" => string.Create(CultureInfo.InvariantCulture,
+                $"BisimulationMDP ({data["Reduction"]}): {data["OriginalStates"]} -> {data["QuotientStates"]} states " +
+                $"(-{data["StateReductionPercent"]:0.##}%), peak={data["PeakStates"]}, gamma={data["Gamma"]:0.##}"),
             "stochastic" => string.Create(CultureInfo.InvariantCulture,
                 $"Monte Carlo: expected makespan={data["ExpectedMakespan"]:F2}, P95={data["P95Makespan"]:F2}, " +
                 $"worst-case={data["WorstCaseMakespan"]:F2}, stdDev={data["StdDevMakespan"]:F2}"),
