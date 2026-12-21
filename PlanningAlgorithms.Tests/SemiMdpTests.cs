@@ -268,4 +268,25 @@ public sealed class SemiMdpTests
         Assert.True(warm.ReplanCount > 0);
         Assert.True(warm.AverageWarmStartIterations < cold.AverageWarmStartIterations);
     }
+
+    [Fact]
+    public void WeightedMvi_WithNearUnitControllableDiscount_RecoversFmsNominalMakespan()
+    {
+        var fms = new FlexibleManufacturingSystem();
+        var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
+        var nomRates = SemiMdpValueIterationSolver.RatesFromDurations(
+            SemiMdpValueIterationSolver.ExtractNominalDurations(fms, model.Events),
+            model.Events.Select(e => !e.IsControllable).ToArray());
+
+        var sol = ModifiedValueIterationSolver.Solve(
+            model, gamma: 0.7, tolerance: 1e-10, uncontrollableWeights: nomRates, controllableDiscount: 0.9999);
+        Assert.Equal(0.9999, sol.ControllableDiscount);
+
+        var (seq, mk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+            fms, 2, s => model.TryGetIndex(s, out int idx)
+                ? sol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray()
+                : []);
+        Assert.True(seq.Completed);
+        Assert.Equal(429.0, mk, precision: 6);
+    }
 }

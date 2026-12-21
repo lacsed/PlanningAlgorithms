@@ -19,7 +19,8 @@ internal static class SemiMdpBenchmark
         double gamma = ReadDouble(args, "--gamma", ModifiedValueIterationSolver.DefaultGamma);
         if (args.Contains("--paper-eval"))
         {
-            RunPaperEval(output, gamma);
+            string? exportMcPath = ReadString(args, "--export-mc");
+            RunPaperEval(output, gamma, exportMcPath);
             return 0;
         }
 
@@ -202,11 +203,13 @@ internal static class SemiMdpBenchmark
             itl, 5,
             new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
             prebuiltModel: itlModel);
+        AssertCompleted(beforeShift.Sequence, "ITL beforeShift");
         var afterShift = SemiMdpTimedSequenceGeneration.RunMonolithic(
             itl, 15,
             new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
             dynamicDurationOverride: (ev, obs) => (obs >= 30 && ev.ToString() == "4") ? 125f : -1f,
             prebuiltModel: itlModel);
+        AssertCompleted(afterShift.Sequence, "ITL afterShift");
         var ev4 = itl.Events.First(e => e.ToString() == "4");
         var ev2 = itl.Events.First(e => e.ToString() == "2");
         output.WriteLine();
@@ -431,13 +434,21 @@ internal static class SemiMdpBenchmark
         return fallback;
     }
 
+    private static string? ReadString(string[] args, string flag)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == flag && !string.IsNullOrWhiteSpace(args[i + 1]))
+                return args[i + 1];
+        return null;
+    }
+
     private static void AssertCompleted(TimedSequence seq, string context)
     {
         if (!seq.Completed)
             throw new InvalidOperationException($"Schedule did not complete for {context}.");
     }
 
-    private static void RunPaperEval(TextWriter output, double gamma)
+    private static void RunPaperEval(TextWriter output, double gamma, string? exportMcPath = null)
     {
         output.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"=== SMDP Paper Evaluation (gamma = {gamma:0.##}) ==="));
@@ -465,21 +476,25 @@ internal static class SemiMdpBenchmark
             $"ITL shift details: final est lambda('4')={itlShiftDur.FinalRates[ev4]:F6}, last-solved policy lambda('4')={lastPolicyRate4:F6}, ratio={itlShiftDur.FinalRates[ev2] / itlShiftDur.FinalRates[ev4]:F4}x, replans={itlShiftDur.ReplanCount}"));
         output.WriteLine();
 
-        // B. Factor Ablation on FMS (b=2, 10) and ParametricFms (b=2, 10)
-        output.WriteLine("--- B. Factor Ablation (Nominal Durations, Completion Asserted) ---");
-        output.WriteLine("| Variant | FMS b=2 | FMS b=10 | PFMS b=2 | PFMS b=10 |");
-        output.WriteLine("|---|---:|---:|---:|---:|");
+        // B. Factor Ablation on FMS (b=2, 10, Shift b=10) and ParametricFms (b=2, 10)
+        output.WriteLine("--- B. Factor Ablation (Nominal Durations + FMS Shift, Completion Asserted) ---");
+        output.WriteLine("| Variant | FMS b=2 | FMS b=10 | FMS Shift b=10 | PFMS b=2 | PFMS b=10 |");
+        output.WriteLine("|---|---:|---:|---:|---:|---:|");
 
         var fms = new FlexibleManufacturingSystem();
         var fmsModel = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
         var pfms = new ParametricFms(3, 1, 2, true);
         var pfmsModel = SctMdpModel.FromSystem(new MonolithicLogicalSystem(pfms));
 
-        double RunStaticMvi(ISchedulingProblem p, SctMdpModel m, int b, double g, double tol, double[]? weights = null, double? gc = null)
+        Func<AbstractEvent, int, float> fmsShiftOv = (ev, obs) =>
+            (obs >= 40 && (ev.ToString() == "42" || ev.ToString() == "52" || ev.ToString() == "54")) ? 95f : -1f;
+
+        double RunStaticMvi(ISchedulingProblem p, SctMdpModel m, int b, double g, double tol, double[]? weights = null, double? gc = null, Func<AbstractEvent, int, float>? ov = null)
         {
             var sol = ModifiedValueIterationSolver.Solve(m, g, tolerance: tol, uncontrollableWeights: weights, controllableDiscount: gc);
             var (seq, mk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
-                p, b, s => m.TryGetIndex(s, out int idx) ? sol.RankedActions(idx).Select(r => (m.Events[r.EventId], r.Value)).ToArray() : []);
+                p, b, s => m.TryGetIndex(s, out int idx) ? sol.RankedActions(idx).Select(r => (m.Events[r.EventId], r.Value)).ToArray() : [],
+                dynamicDurationOverride: ov);
             AssertCompleted(seq, $"StaticMVI {p.GetType().Name} b={b}");
             return mk;
         }
@@ -490,21 +505,22 @@ internal static class SemiMdpBenchmark
             return SemiMdpValueIterationSolver.RatesFromDurations(durs, m.Events.Select(e => !e.IsControllable).ToArray());
         }
 
-        double RunAmdp(ISchedulingProblem p, SctMdpModel m, int b, WeightUpdateMode mode)
+        double RunAmdp(ISchedulingProblem p, SctMdpModel m, int b, WeightUpdateMode mode, Func<AbstractEvent, int, float>? ov = null)
         {
             var r = AdaptiveTimedSequenceGeneration.RunMonolithic(
-                p, b, new AdaptiveMdpConfig(Gamma: gamma, WeightConfig: new AdaptiveWeightConfig(Mode: mode)), prebuiltModel: m);
+                p, b, new AdaptiveMdpConfig(Gamma: gamma, WeightConfig: new AdaptiveWeightConfig(Mode: mode)),
+                dynamicDurationOverride: ov, prebuiltModel: m);
             AssertCompleted(r.Sequence, $"AMDP {mode} {p.GetType().Name} b={b}");
             return r.Makespan;
         }
 
-        double RunSmdp(ISchedulingProblem p, SctMdpModel m, int b, double g, double gc, bool adaptive, WeightUpdateMode mode, double tol = 1e-6)
+        double RunSmdp(ISchedulingProblem p, SctMdpModel m, int b, double g, double gc, bool adaptive, WeightUpdateMode mode, double tol = 1e-6, Func<AbstractEvent, int, float>? ov = null)
         {
             var r = SemiMdpTimedSequenceGeneration.RunMonolithic(
                 p, b,
                 new SemiMdpConfig(Gamma: g, ControllableDiscount: gc, Adaptive: adaptive,
                     WeightConfig: new AdaptiveWeightConfig(Mode: mode), ValueTolerance: tol),
-                prebuiltModel: m);
+                dynamicDurationOverride: ov, prebuiltModel: m);
             AssertCompleted(r.Sequence, $"SMDP {p.GetType().Name} b={b}");
             return r.Makespan;
         }
@@ -512,25 +528,25 @@ internal static class SemiMdpBenchmark
         var fmsNomW = NominalWeights(fms, fmsModel);
         var pfmsNomW = NominalWeights(pfms, pfmsModel);
 
-        void AblRow(string name, Func<ISchedulingProblem, SctMdpModel, int, double> fn)
+        void AblRow(string name, Func<ISchedulingProblem, SctMdpModel, int, Func<AbstractEvent, int, float>?, double> fn)
         {
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"| {name} | {fn(fms, fmsModel, 2):0.##} | {fn(fms, fmsModel, 10):0.##} | {fn(pfms, pfmsModel, 2):0.##} | {fn(pfms, pfmsModel, 10):0.##} |"));
+                $"| {name} | {fn(fms, fmsModel, 2, null):0.##} | {fn(fms, fmsModel, 10, null):0.##} | {fn(fms, fmsModel, 10, fmsShiftOv):0.##} | {fn(pfms, pfmsModel, 2, null):0.##} | {fn(pfms, pfmsModel, 10, null):0.##} |"));
         }
 
-        AblRow("Static MVI (uniform, tol=1e-10)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-10));
-        AblRow("Static MVI (uniform, tol=1e-6)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-6));
-        AblRow("Static MVI (nominal 1/d weights, gc=0.7)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-10, p == fms ? fmsNomW : pfmsNomW));
-        AblRow("Static MVI (nominal 1/d weights, gc=0.9999)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-10, p == fms ? fmsNomW : pfmsNomW, 0.9999));
-        AblRow("AMDP Dur (online)", (p, m, b) => RunAmdp(p, m, b, WeightUpdateMode.DurationEwma));
-        AblRow("Static SMDP (gc=0.7, g=0.7)", (p, m, b) => RunSmdp(p, m, b, gamma, 0.7, false, WeightUpdateMode.DurationEwma));
-        AblRow("Static SMDP (gc=0.9999, g=0.5)", (p, m, b) => RunSmdp(p, m, b, 0.5, 0.9999, false, WeightUpdateMode.DurationEwma));
-        AblRow("Static SMDP (gc=0.9999, g=0.7, tol=1e-6)", (p, m, b) => RunSmdp(p, m, b, 0.7, 0.9999, false, WeightUpdateMode.DurationEwma, 1e-6));
-        AblRow("Static SMDP (gc=0.9999, g=0.7, tol=1e-10)", (p, m, b) => RunSmdp(p, m, b, 0.7, 0.9999, false, WeightUpdateMode.DurationEwma, 1e-10));
-        AblRow("Static SMDP (gc=0.9999, g=0.9)", (p, m, b) => RunSmdp(p, m, b, 0.9, 0.9999, false, WeightUpdateMode.DurationEwma));
-        AblRow("ASMDP Race (online)", (p, m, b) => RunSmdp(p, m, b, gamma, 0.9999, true, WeightUpdateMode.CompetingRisksRace));
-        AblRow("ASMDP Dur (online)", (p, m, b) => RunSmdp(p, m, b, gamma, 0.9999, true, WeightUpdateMode.DurationEwma));
-        AblRow("ASMDP Hyb (online)", (p, m, b) => RunSmdp(p, m, b, gamma, 0.9999, true, WeightUpdateMode.Hybrid));
+        AblRow("Static MVI (uniform, tol=1e-10)", (p, m, b, ov) => RunStaticMvi(p, m, b, gamma, 1e-10, ov: ov));
+        AblRow("Static MVI (uniform, tol=1e-6)", (p, m, b, ov) => RunStaticMvi(p, m, b, gamma, 1e-6, ov: ov));
+        AblRow("Static MVI (nominal 1/d weights, gc=0.7)", (p, m, b, ov) => RunStaticMvi(p, m, b, gamma, 1e-10, p == fms ? fmsNomW : pfmsNomW, ov: ov));
+        AblRow("Static MVI (nominal 1/d weights, gc=0.9999)", (p, m, b, ov) => RunStaticMvi(p, m, b, gamma, 1e-10, p == fms ? fmsNomW : pfmsNomW, 0.9999, ov));
+        AblRow("AMDP Dur (online)", (p, m, b, ov) => RunAmdp(p, m, b, WeightUpdateMode.DurationEwma, ov));
+        AblRow("Static SMDP (gc=0.7, g=0.7)", (p, m, b, ov) => RunSmdp(p, m, b, gamma, 0.7, false, WeightUpdateMode.DurationEwma, ov: ov));
+        AblRow("Static SMDP (gc=0.9999, g=0.5)", (p, m, b, ov) => RunSmdp(p, m, b, 0.5, 0.9999, false, WeightUpdateMode.DurationEwma, ov: ov));
+        AblRow("Static SMDP (gc=0.9999, g=0.7, tol=1e-6)", (p, m, b, ov) => RunSmdp(p, m, b, 0.7, 0.9999, false, WeightUpdateMode.DurationEwma, 1e-6, ov));
+        AblRow("Static SMDP (gc=0.9999, g=0.7, tol=1e-10)", (p, m, b, ov) => RunSmdp(p, m, b, 0.7, 0.9999, false, WeightUpdateMode.DurationEwma, 1e-10, ov));
+        AblRow("Static SMDP (gc=0.9999, g=0.9)", (p, m, b, ov) => RunSmdp(p, m, b, 0.9, 0.9999, false, WeightUpdateMode.DurationEwma, ov: ov));
+        AblRow("ASMDP Race (online)", (p, m, b, ov) => RunSmdp(p, m, b, gamma, 0.9999, true, WeightUpdateMode.CompetingRisksRace, ov: ov));
+        AblRow("ASMDP Dur (online)", (p, m, b, ov) => RunSmdp(p, m, b, gamma, 0.9999, true, WeightUpdateMode.DurationEwma, ov: ov));
+        AblRow("ASMDP Hyb (online)", (p, m, b, ov) => RunSmdp(p, m, b, gamma, 0.9999, true, WeightUpdateMode.Hybrid, ov: ov));
         output.WriteLine();
 
         // C. Matched Counterfactual Warm-Start vs Cold-Start Replanning
@@ -576,9 +592,24 @@ internal static class SemiMdpBenchmark
 
         // D. Independent 30-Seed Monte Carlo Evaluation (fresh estimator & cold start per episode)
         output.WriteLine("--- D. Independent 30-Seed Monte Carlo (Fresh Estimator per Episode, TruncatedNormal sigma=0.35 on [0.2, 3.0]) ---");
-        RunIndependentMc(output, "ITL MC30 (b=10)", () => new IndustrialTransferLine(), 10, gamma, 30);
-        RunIndependentMc(output, "Agv(5) MC30 (b=6)", () => new AgvTransferSystem(5, true), 6, gamma, 30);
-        RunIndependentMc(output, "FMS MC30 (b=4)", () => new FlexibleManufacturingSystem(), 4, gamma, 30);
+        StreamWriter? csvWriter = null;
+        if (!string.IsNullOrWhiteSpace(exportMcPath))
+        {
+            string? dir = Path.GetDirectoryName(Path.GetFullPath(exportMcPath));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            csvWriter = new StreamWriter(exportMcPath, append: false);
+            csvWriter.WriteLine("Scenario,Seed,StaticMVI,StaticWMVI_gc07,StaticWMVI_gc9999,AMDP_Dur,StaticSMDP,ASMDP_Race,ASMDP_Dur,ASMDP_Hyb");
+        }
+        try
+        {
+            RunIndependentMc(output, "ITL MC30 (b=10)", () => new IndustrialTransferLine(), 10, gamma, 30, csvWriter);
+            RunIndependentMc(output, "Agv(5) MC30 (b=6)", () => new AgvTransferSystem(5, true), 6, gamma, 30, csvWriter);
+            RunIndependentMc(output, "FMS MC30 (b=4)", () => new FlexibleManufacturingSystem(), 4, gamma, 30, csvWriter);
+        }
+        finally
+        {
+            csvWriter?.Dispose();
+        }
     }
 
     private static void RunIndependentMc(
@@ -587,7 +618,8 @@ internal static class SemiMdpBenchmark
         Func<ISchedulingProblem> factory,
         int batch,
         double gamma,
-        int nSeeds)
+        int nSeeds,
+        StreamWriter? csvWriter = null)
     {
         var problem = factory();
         var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(problem));
@@ -596,8 +628,9 @@ internal static class SemiMdpBenchmark
         var nomRates = SemiMdpValueIterationSolver.RatesFromDurations(
             SemiMdpValueIterationSolver.ExtractNominalDurations(problem, model.Events), model.Events.Select(e => !e.IsControllable).ToArray());
         var staticWeightedMviSol = ModifiedValueIterationSolver.Solve(model, gamma, tolerance: 1e-10, uncontrollableWeights: nomRates);
+        var staticWeightedMviGc9999Sol = ModifiedValueIterationSolver.Solve(model, gamma, tolerance: 1e-10, uncontrollableWeights: nomRates, controllableDiscount: 0.9999);
 
-        string[] names = ["Static MVI", "Static W-MVI", "AMDP Dur", "Static SMDP", "ASMDP Race", "ASMDP Dur", "ASMDP Hyb"];
+        string[] names = ["Static MVI", "Static W-MVI (gc=0.7)", "Static W-MVI (gc=0.9999)", "AMDP Dur", "Static SMDP", "ASMDP Race", "ASMDP Dur", "ASMDP Hyb"];
         var vals = names.Select(_ => new double[nSeeds]).ToArray();
 
         for (int i = 0; i < nSeeds; i++)
@@ -616,35 +649,47 @@ internal static class SemiMdpBenchmark
             AssertCompleted(s1, $"{label} StaticWMVI s={seed}");
             vals[1][i] = m1;
 
-            var r2 = AdaptiveTimedSequenceGeneration.RunMonolithic(
+            var (s2, m2) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+                problem, batch, s => model.TryGetIndex(s, out int idx) ? staticWeightedMviGc9999Sol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray() : [],
+                dm, new Random(seed));
+            AssertCompleted(s2, $"{label} StaticWMVI_gc9999 s={seed}");
+            vals[2][i] = m2;
+
+            var r3 = AdaptiveTimedSequenceGeneration.RunMonolithic(
                 problem, batch, new AdaptiveMdpConfig(Gamma: gamma, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
                 dm, new Random(seed), prebuiltModel: model);
-            AssertCompleted(r2.Sequence, $"{label} AMDP s={seed}");
-            vals[2][i] = r2.Makespan;
-
-            var r3 = SemiMdpTimedSequenceGeneration.RunMonolithic(
-                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: false),
-                dm, new Random(seed), prebuiltModel: model);
-            AssertCompleted(r3.Sequence, $"{label} StaticSMDP s={seed}");
+            AssertCompleted(r3.Sequence, $"{label} AMDP s={seed}");
             vals[3][i] = r3.Makespan;
 
             var r4 = SemiMdpTimedSequenceGeneration.RunMonolithic(
-                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.CompetingRisksRace)),
+                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: false),
                 dm, new Random(seed), prebuiltModel: model);
-            AssertCompleted(r4.Sequence, $"{label} ASMDPRace s={seed}");
+            AssertCompleted(r4.Sequence, $"{label} StaticSMDP s={seed}");
             vals[4][i] = r4.Makespan;
 
             var r5 = SemiMdpTimedSequenceGeneration.RunMonolithic(
-                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
+                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.CompetingRisksRace)),
                 dm, new Random(seed), prebuiltModel: model);
-            AssertCompleted(r5.Sequence, $"{label} ASMDPDur s={seed}");
+            AssertCompleted(r5.Sequence, $"{label} ASMDPRace s={seed}");
             vals[5][i] = r5.Makespan;
 
             var r6 = SemiMdpTimedSequenceGeneration.RunMonolithic(
+                problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
+                dm, new Random(seed), prebuiltModel: model);
+            AssertCompleted(r6.Sequence, $"{label} ASMDPDur s={seed}");
+            vals[6][i] = r6.Makespan;
+
+            var r7 = SemiMdpTimedSequenceGeneration.RunMonolithic(
                 problem, batch, new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.Hybrid)),
                 dm, new Random(seed), prebuiltModel: model);
-            AssertCompleted(r6.Sequence, $"{label} ASMDPHyb s={seed}");
-            vals[6][i] = r6.Makespan;
+            AssertCompleted(r7.Sequence, $"{label} ASMDPHyb s={seed}");
+            vals[7][i] = r7.Makespan;
+
+            if (csvWriter is not null)
+            {
+                csvWriter.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"{label},{seed},{vals[0][i]:F6},{vals[1][i]:F6},{vals[2][i]:F6},{vals[3][i]:F6},{vals[4][i]:F6},{vals[5][i]:F6},{vals[6][i]:F6},{vals[7][i]:F6}"));
+            }
         }
 
         output.WriteLine($"### {label} (n={nSeeds}, all {nSeeds}/{nSeeds} completed)");
@@ -678,6 +723,23 @@ internal static class SemiMdpBenchmark
             double pSign = TwoSidedSignTestP(wins, losses);
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"| {names[m]} | {mean:F2} +- {sd:F2} | {wins}/{ties}/{losses} | {dMean:+0.00;-0.00;0.00} [{dMean - half:+0.00;-0.00;0.00}, {dMean + half:+0.00;-0.00;0.00}] | {pSign:F4} |"));
+        }
+        {
+            int wins = 0, ties = 0, losses = 0;
+            var diffs = new double[nSeeds];
+            for (int i = 0; i < nSeeds; i++)
+            {
+                diffs[i] = vals[4][i] - vals[2][i];
+                if (diffs[i] < -1e-6) wins++;
+                else if (diffs[i] > 1e-6) losses++;
+                else ties++;
+            }
+            double dMean = diffs.Average();
+            double dSd = Math.Sqrt(diffs.Sum(d => (d - dMean) * (d - dMean)) / (nSeeds - 1));
+            double half = tCrit * dSd / Math.Sqrt(nSeeds);
+            double pSign = TwoSidedSignTestP(wins, losses);
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"Paired Static SMDP - Static W-MVI (gc=0.9999): {dMean:+0.00;-0.00;0.00} [{dMean - half:+0.00;-0.00;0.00}, {dMean + half:+0.00;-0.00;0.00}], W/T/L={wins}/{ties}/{losses}, sign p={pSign:F4}"));
         }
         output.WriteLine();
     }
