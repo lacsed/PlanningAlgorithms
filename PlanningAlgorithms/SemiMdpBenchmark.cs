@@ -85,21 +85,25 @@ internal static class SemiMdpBenchmark
                 problem, batch,
                 new AdaptiveMdpConfig(Gamma: gamma, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
                 prebuiltModel: model);
+            AssertCompleted(amdpDur.Sequence, name + " AMDPDur");
 
             var staticSmdp = SemiMdpTimedSequenceGeneration.RunMonolithic(
                 problem, batch,
                 new SemiMdpConfig(Gamma: gamma, Adaptive: false),
                 prebuiltModel: model);
+            AssertCompleted(staticSmdp.Sequence, name + " StaticSMDP");
 
             var asmdpDur = SemiMdpTimedSequenceGeneration.RunMonolithic(
                 problem, batch,
                 new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
                 prebuiltModel: model);
+            AssertCompleted(asmdpDur.Sequence, name + " ASMDPDur");
 
             var asmdpHyb = SemiMdpTimedSequenceGeneration.RunMonolithic(
                 problem, batch,
                 new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.Hybrid)),
                 prebuiltModel: model);
+            AssertCompleted(asmdpHyb.Sequence, name + " ASMDPHyb");
 
             string staticLagCell = "n/a";
             string adaptLagCell = "n/a";
@@ -110,6 +114,7 @@ internal static class SemiMdpBenchmark
                     mod, batch,
                     new SemiMdpConfig(Gamma: gamma, Adaptive: false, UseModularLagrangian: true),
                     prebuiltDecomposition: decomp);
+                AssertCompleted(staticLag.Sequence, name + " StaticLag");
                 staticLagCell = string.Create(CultureInfo.InvariantCulture,
                     $"{staticLag.Makespan:0.##} ({staticLag.SolveMilliseconds:0.0} ms)");
 
@@ -118,6 +123,7 @@ internal static class SemiMdpBenchmark
                     new SemiMdpConfig(Gamma: gamma, Adaptive: true, UseModularLagrangian: true,
                         WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
                     prebuiltDecomposition: decomp);
+                AssertCompleted(adaptLag.Sequence, name + " AdaptLag");
                 adaptLagCell = FormatRun(adaptLag);
             }
 
@@ -237,21 +243,25 @@ internal static class SemiMdpBenchmark
             problem, batch,
             new AdaptiveMdpConfig(Gamma: gamma, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
             durationModel, new Random(seed), overrideFn, prebuiltModel: model);
+        AssertCompleted(amdpDur.Sequence, label + " AMDPDur");
 
         var staticSmdp = SemiMdpTimedSequenceGeneration.RunMonolithic(
             problem, batch,
             new SemiMdpConfig(Gamma: gamma, Adaptive: false),
             durationModel, new Random(seed), overrideFn, prebuiltModel: model);
+        AssertCompleted(staticSmdp.Sequence, label + " StaticSMDP");
 
         var asmdpDur = SemiMdpTimedSequenceGeneration.RunMonolithic(
             problem, batch,
             new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
             durationModel, new Random(seed), overrideFn, prebuiltModel: model);
+        AssertCompleted(asmdpDur.Sequence, label + " ASMDPDur");
 
         var asmdpHyb = SemiMdpTimedSequenceGeneration.RunMonolithic(
             problem, batch,
             new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.Hybrid)),
             durationModel, new Random(seed), overrideFn, prebuiltModel: model);
+        AssertCompleted(asmdpHyb.Sequence, label + " ASMDPHyb");
 
         string staticLagMk = "n/a";
         string adaptLagCell = "n/a";
@@ -262,6 +272,7 @@ internal static class SemiMdpBenchmark
                 mod, batch,
                 new SemiMdpConfig(Gamma: gamma, Adaptive: false, UseModularLagrangian: true),
                 durationModel, new Random(seed), overrideFn, prebuiltDecomposition: decomp);
+            AssertCompleted(staticLag.Sequence, label + " StaticLag");
             staticLagMk = string.Create(CultureInfo.InvariantCulture, $"{staticLag.Makespan:0.##}");
 
             var adaptLag = SemiMdpTimedSequenceGeneration.RunModularLagrangian(
@@ -269,6 +280,7 @@ internal static class SemiMdpBenchmark
                 new SemiMdpConfig(Gamma: gamma, Adaptive: true, UseModularLagrangian: true,
                     WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
                 durationModel, new Random(seed), overrideFn, prebuiltDecomposition: decomp);
+            AssertCompleted(adaptLag.Sequence, label + " AdaptLag");
             adaptLagCell = string.Create(CultureInfo.InvariantCulture, $"{adaptLag.Makespan:0.##} ({adaptLag.ReplanCount})");
         }
 
@@ -331,6 +343,7 @@ internal static class SemiMdpBenchmark
                 problem, batch,
                 new AdaptiveMdpConfig(Gamma: gamma, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
                 durationModel, new Random(seed), sharedEstimator: amdpEst, warmStartSolution: amdpWarm, prebuiltModel: model);
+            AssertCompleted(amdpRun.Sequence, label + " AMDPDur");
             amdpWarm = amdpRun.FinalMonolithicSolution;
             sumAmdpDur += amdpRun.Makespan;
 
@@ -338,12 +351,14 @@ internal static class SemiMdpBenchmark
                 problem, batch,
                 new SemiMdpConfig(Gamma: gamma, Adaptive: false),
                 durationModel, new Random(seed), prebuiltModel: model);
+            AssertCompleted(staticSmdpRun.Sequence, label + " StaticSMDP");
             sumStaticSmdp += staticSmdpRun.Makespan;
 
             var durRun = SemiMdpTimedSequenceGeneration.RunMonolithic(
                 problem, batch,
                 new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
                 durationModel, new Random(seed), sharedEstimator: durEst, warmStartSolution: durWarm, prebuiltModel: model);
+            AssertCompleted(durRun.Sequence, label + " ASMDPDur");
             durWarm = durRun.FinalMonolithicSolution;
             sumAsmdpDur += durRun.Makespan;
             replansDur += durRun.ReplanCount;
@@ -355,6 +370,7 @@ internal static class SemiMdpBenchmark
                 problem, batch,
                 new SemiMdpConfig(Gamma: gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.Hybrid)),
                 durationModel, new Random(seed), sharedEstimator: hybEst, warmStartSolution: hybWarm, prebuiltModel: model);
+            AssertCompleted(hybRun.Sequence, label + " ASMDPHyb");
             hybWarm = hybRun.FinalMonolithicSolution;
             sumAsmdpHyb += hybRun.Makespan;
             replansHyb += hybRun.ReplanCount;
@@ -368,6 +384,7 @@ internal static class SemiMdpBenchmark
                     modP, batch,
                     new SemiMdpConfig(Gamma: gamma, Adaptive: false, UseModularLagrangian: true),
                     durationModel, new Random(seed), prebuiltDecomposition: decomp);
+                AssertCompleted(staticLagRun.Sequence, label + " StaticLag");
                 sumStaticLag += staticLagRun.Makespan;
 
                 var adaptLagRun = SemiMdpTimedSequenceGeneration.RunModularLagrangian(
@@ -375,6 +392,7 @@ internal static class SemiMdpBenchmark
                     new SemiMdpConfig(Gamma: gamma, Adaptive: true, UseModularLagrangian: true,
                         WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
                     durationModel, new Random(seed), sharedEstimator: lagEst, warmStartSolution: lagWarm, prebuiltDecomposition: decomp);
+                AssertCompleted(adaptLagRun.Sequence, label + " AdaptLag");
                 lagWarm = adaptLagRun.FinalLagrangianSolution;
                 sumAdaptLag += adaptLagRun.Makespan;
                 replansLag += adaptLagRun.ReplanCount;
@@ -457,9 +475,9 @@ internal static class SemiMdpBenchmark
         var pfms = new ParametricFms(3, 1, 2, true);
         var pfmsModel = SctMdpModel.FromSystem(new MonolithicLogicalSystem(pfms));
 
-        double RunStaticMvi(ISchedulingProblem p, SctMdpModel m, int b, double g, double tol, double[]? weights = null)
+        double RunStaticMvi(ISchedulingProblem p, SctMdpModel m, int b, double g, double tol, double[]? weights = null, double? gc = null)
         {
-            var sol = ModifiedValueIterationSolver.Solve(m, g, tolerance: tol, uncontrollableWeights: weights);
+            var sol = ModifiedValueIterationSolver.Solve(m, g, tolerance: tol, uncontrollableWeights: weights, controllableDiscount: gc);
             var (seq, mk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
                 p, b, s => m.TryGetIndex(s, out int idx) ? sol.RankedActions(idx).Select(r => (m.Events[r.EventId], r.Value)).ToArray() : []);
             AssertCompleted(seq, $"StaticMVI {p.GetType().Name} b={b}");
@@ -502,7 +520,8 @@ internal static class SemiMdpBenchmark
 
         AblRow("Static MVI (uniform, tol=1e-10)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-10));
         AblRow("Static MVI (uniform, tol=1e-6)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-6));
-        AblRow("Static MVI (nominal 1/d weights)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-10, p == fms ? fmsNomW : pfmsNomW));
+        AblRow("Static MVI (nominal 1/d weights, gc=0.7)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-10, p == fms ? fmsNomW : pfmsNomW));
+        AblRow("Static MVI (nominal 1/d weights, gc=0.9999)", (p, m, b) => RunStaticMvi(p, m, b, gamma, 1e-10, p == fms ? fmsNomW : pfmsNomW, 0.9999));
         AblRow("AMDP Dur (online)", (p, m, b) => RunAmdp(p, m, b, WeightUpdateMode.DurationEwma));
         AblRow("Static SMDP (gc=0.7, g=0.7)", (p, m, b) => RunSmdp(p, m, b, gamma, 0.7, false, WeightUpdateMode.DurationEwma));
         AblRow("Static SMDP (gc=0.9999, g=0.5)", (p, m, b) => RunSmdp(p, m, b, 0.5, 0.9999, false, WeightUpdateMode.DurationEwma));
@@ -531,7 +550,8 @@ internal static class SemiMdpBenchmark
                 dynamicDurationOverride: ov, prebuiltModel: m);
             AssertCompleted(cold.Sequence, label + " cold");
             AssertCompleted(warm.Sequence, label + " warm");
-            if (Math.Abs(cold.Makespan - warm.Makespan) > 1e-6 || cold.ReplanCount != warm.ReplanCount)
+            bool sameTrace = cold.Sequence.Sequence.Length == warm.Sequence.Sequence.Length && cold.Sequence.Sequence.Zip(warm.Sequence.Sequence).All(p => Equals(p.First, p.Second));
+            if (!sameTrace || Math.Abs(cold.Makespan - warm.Makespan) > 1e-9 || cold.ReplanCount != warm.ReplanCount)
                 throw new InvalidOperationException($"Matched warm/cold mismatch on {label}");
             double red = cold.AverageWarmStartIterations > 0
                 ? 100.0 * (cold.AverageWarmStartIterations - warm.AverageWarmStartIterations) / cold.AverageWarmStartIterations

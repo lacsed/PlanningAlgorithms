@@ -8,10 +8,11 @@ namespace PlanningAlgorithms.Mdp;
 public sealed class MviSolution
 {
     internal MviSolution(SctMdpModel model, double gamma, double[] values, double[] waitValues, int iterations,
-        double residual, double[]? uncontrollableWeights = null)
+        double residual, double[]? uncontrollableWeights = null, double? controllableDiscount = null)
     {
         Model = model;
         Gamma = gamma;
+        ControllableDiscount = controllableDiscount ?? gamma;
         Values = values;
         WaitValues = waitValues;
         Iterations = iterations;
@@ -24,6 +25,9 @@ public sealed class MviSolution
 
     /// <summary>Discount factor.</summary>
     public double Gamma { get; }
+
+    /// <summary>Discount factor applied to controllable transitions (defaults to <see cref="Gamma"/>).</summary>
+    public double ControllableDiscount { get; }
 
     /// <summary>Optimal state values <c>V*(x)</c>.</summary>
     public double[] Values { get; }
@@ -44,7 +48,7 @@ public sealed class MviSolution
     public double? ControllableValue(int state, int eventId)
     {
         int next = Model.ControllableSuccessor(state, eventId);
-        return next < 0 ? null : Model.Rewards[next] + Gamma * Values[next];
+        return next < 0 ? null : Model.Rewards[next] + ControllableDiscount * Values[next];
     }
 
     /// <summary>Action value of any enabled uncontrollable event (they share one distribution), or null.</summary>
@@ -57,7 +61,7 @@ public sealed class MviSolution
         var events = Model.ControllableEvents[state];
         var next = Model.ControllableNext[state];
         for (int i = 0; i < events.Length; i++)
-            list.Add((events[i], Model.Rewards[next[i]] + Gamma * Values[next[i]]));
+            list.Add((events[i], Model.Rewards[next[i]] + ControllableDiscount * Values[next[i]]));
         if (!double.IsNaN(WaitValues[state]))
             foreach (int id in EnabledUncontrollableIds(state))
                 list.Add((id, WaitValues[state]));
@@ -82,7 +86,7 @@ public static class ModifiedValueIterationSolver
     /// When <paramref name="initialValues"/> is provided, value iteration warm-starts from it.
     /// </remarks>
     public static MviSolution Solve(SctMdpModel model, double gamma = DefaultGamma, double tolerance = 1e-12,
-        int maxIterations = 1_000_000, double[]? uncontrollableWeights = null, double[]? initialValues = null)
+        int maxIterations = 1_000_000, double[]? uncontrollableWeights = null, double[]? initialValues = null, double? controllableDiscount = null)
     {
         ArgumentNullException.ThrowIfNull(model);
         if (!(gamma >= 0 && gamma < 1)) throw new ArgumentOutOfRangeException(nameof(gamma), "Gamma must be in [0, 1).");
@@ -122,17 +126,18 @@ public static class ModifiedValueIterationSolver
         int iterations = 0;
         while (residual > tolerance && iterations < maxIterations)
         {
-            residual = Sweep(model, gamma, v, next, weightsCopy);
+            double gammaC = controllableDiscount ?? gamma;
+            residual = Sweep(model, gamma, gammaC, v, next, weightsCopy);
             (v, next) = (next, v);
             iterations++;
         }
 
         var wait = new double[n];
         for (int x = 0; x < n; x++) wait[x] = WaitValue(model, gamma, v, x, weightsCopy);
-        return new MviSolution(model, gamma, v, wait, iterations, residual, weightsCopy);
+        return new MviSolution(model, gamma, v, wait, iterations, residual, weightsCopy, controllableDiscount);
     }
 
-    private static double Sweep(SctMdpModel model, double gamma, double[] v, double[] result, double[]? weights)
+    private static double Sweep(SctMdpModel model, double gamma, double gammaC, double[] v, double[] result, double[]? weights)
     {
         double residual = 0;
         for (int x = 0; x < model.StateCount; x++)
@@ -142,7 +147,7 @@ public static class ModifiedValueIterationSolver
             for (int i = 0; i < succ.Length; i++)
             {
                 int y = succ[i];
-                double q = model.Rewards[y] + gamma * v[y];
+                double q = model.Rewards[y] + gammaC * v[y];
                 if (q > best) best = q;
             }
             double w = WaitValue(model, gamma, v, x, weights);
