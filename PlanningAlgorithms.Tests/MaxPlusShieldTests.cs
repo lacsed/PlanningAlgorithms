@@ -133,50 +133,53 @@ public sealed class MaxPlusShieldTests
 
 #if HAS_ULTRADES_MAXPLUS
     [Fact]
-    public void FormalUltraDesMaxPlusAdapterMatchesHeapPeriodsAndRunsWithZeroBlocking()
+    public void Coupled16SlotFormalAdapterMatchesT157AndReproducesNominal429_743_1685WithZeroInterventions()
     {
         var fms = new FlexibleManufacturingSystem();
-        var (heap, nominalBatch, batchStarts) = FmsFormalShieldFactory.BuildFmsHeap(fms);
-        Assert.Equal(44, nominalBatch.Length);
+        var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
+        var coupled = FmsFormalShieldFactory.BuildCoupledFmsReference(fms, model);
 
-        var nom0 = FmsFormalShieldFactory.BuildNominalCertificate(heap, nominalBatch, 0.0);
-        var nom10 = FmsFormalShieldFactory.BuildNominalCertificate(heap, nominalBatch, 0.10);
-        var q95B4 = FmsFormalShieldFactory.BuildSidakCertificate(heap, nominalBatch, 4, 0.95);
+        Assert.Equal(16, coupled.CoupledModel.Slots.Count);
+        Assert.Equal(44, coupled.SteadyStateCycle.Length);
+        Assert.Equal(157.0, coupled.NominalKarpPeriod, 6);
 
-        Assert.InRange(nom0.CertifiedPeriod, 156.0, 156.01);
-        Assert.InRange(nom10.CertifiedPeriod, 171.6, 171.61);
-        // Sidak Q95 over 4 * 44 = 176 operations yields T_c ~= 344 s/batch
-        Assert.InRange(q95B4.CertifiedPeriod, 340.0, 350.0);
+        var cert0 = FmsFormalShieldFactory.BuildCoupledNominalCertificate(coupled, 0.0);
+        var cert10 = FmsFormalShieldFactory.BuildCoupledNominalCertificate(coupled, 0.10);
+        var q95B4 = FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 4, 0.95);
+
+        Assert.Equal(157.0, cert0.CertifiedPeriod, 6);
+        Assert.Equal(172.7, cert10.CertifiedPeriod, 6);
+        Assert.True(cert0.EnvelopeOffset > 100.0); // transient startup offset ~= 113 s
         Assert.True(q95B4.HorizonOperations == 176);
 
-        IShield adapter = FmsFormalShieldFactory.CreateAdapter(fms, heap, nominalBatch, batchStarts, nom10, 4);
-        var initState = new ShieldState(fms.InitialState, new double[8], new int[8], 0, 0.0, HasActiveUncontrollableTasks: false);
-        var startEv = fms._e[11];
-        Assert.True(adapter.Evaluate(initState, startEv).Allowed);
-        var disabledEv = fms._e[31];
-        Assert.Equal(ShieldVerdict.DeniedDisabled, adapter.Evaluate(initState, disabledEv).Verdict);
+        // Nominal b=2, 4, 10 must reproduce 429, 743, 1685 with 0% interventions and 0 violations
+        var nomDurs = SemiMdpValueIterationSolver.ExtractNominalDurations(fms, model.Events);
+        var isUnctrl = model.Events.Select(e => !e.IsControllable).ToArray();
+        var nomRates = SemiMdpValueIterationSolver.RatesFromDurations(nomDurs, isUnctrl);
+        double beta = SemiMdpValueIterationSolver.CalibrateBeta(nomDurs, isUnctrl, 0.7);
+        var smdpSol = SemiMdpValueIterationSolver.Solve(model, nomRates, beta, tolerance: 1e-10);
+        Func<AbstractState, System.Collections.Generic.IReadOnlyList<(AbstractEvent Event, double Value)>> rank =
+            s => model.TryGetIndex(s, out int idx) ? smdpSol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray() : [];
 
-        // Coupled execution on stochastic FMS (b=4) with both FIFO (weak) and Static SMDP (good)
-        var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
+        foreach (var (batches, expectedMk) in new[] { (2, 429.0), (4, 743.0), (10, 1685.0) })
+        {
+            var metrics = new ShieldRunMetrics();
+            var adapter = FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert0, batches, allowRecovery: true);
+            var (seq, mk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, batches, rank, shield: adapter, shieldMetrics: metrics);
+            Assert.True(seq.Completed);
+            Assert.Equal(expectedMk, mk, 6);
+            Assert.Equal(0, metrics.Interventions);
+            Assert.Equal(0, metrics.EnvelopeViolations);
+        }
+
+        // Stochastic b=4 with AllowExcessNonIncreasingRecovery prevents serialization collapse
         var dm = new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f);
-        var fifoMetrics = new ShieldRunMetrics();
-        var (fifoSeq, fifoMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
-            fms, 4,
-            s => fms.Transitions[s].Keys.Where(e => e.IsControllable).OrderBy(e => e.ToString(), StringComparer.Ordinal).Select((e, i) => (e, (double)(100 - i))).ToArray(),
-            dm, new Random(100),
-            shield: FmsFormalShieldFactory.CreateAdapter(fms, heap, nominalBatch, batchStarts, q95B4, 4),
-            shieldMetrics: fifoMetrics);
-        Assert.True(fifoSeq.Completed);
-        Assert.True(fifoMk > 0);
-        Assert.True(fifoMetrics.TotalDecisions > 0);
-
-        var smdpMetrics = new ShieldRunMetrics();
-        var smdpRun = SemiMdpTimedSequenceGeneration.RunMonolithic(
-            fms, 4, new SemiMdpConfig(Gamma: 0.7, Adaptive: false),
-            dm, new Random(100), prebuiltModel: model,
-            shield: FmsFormalShieldFactory.CreateAdapter(fms, heap, nominalBatch, batchStarts, nom10, 4),
-            shieldMetrics: smdpMetrics);
-        Assert.True(smdpRun.Sequence.Completed);
+        var (uSeq, uMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, 4, rank, dm, new Random(100));
+        var sMetrics = new ShieldRunMetrics();
+        var sAdapter = FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert0, 4, allowRecovery: true);
+        var (sSeq, sMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, 4, rank, dm, new Random(100), shield: sAdapter, shieldMetrics: sMetrics);
+        Assert.True(uSeq.Completed && sSeq.Completed);
+        Assert.InRange(sMk / uMk, 0.90, 1.10);
     }
 #endif
 }
