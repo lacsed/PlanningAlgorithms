@@ -22,7 +22,10 @@ public enum ShieldVerdict
     DeniedBlocking,
 
     /// <summary>Candidate event would leave no way to make progress.</summary>
-    DeniedNoProgress
+    DeniedNoProgress,
+
+    /// <summary>Certified continuation admitted while outside the envelope (nominal rate guarantee suspended until re-entry).</summary>
+    AllowedOutsideEnvelope
 }
 
 /// <summary>
@@ -80,6 +83,22 @@ public interface IShield
 
     /// <summary>Monitors a proposed event against the certificate without modifying controller decisions.</summary>
     ShieldDecision Monitor(ShieldState state, AbstractEvent proposedEvent);
+
+    /// <summary>
+    /// When every ranked controllable proposal was denied and no uncontrollable completion is active,
+    /// asks the shield for a certified continuation (rank-descending progress step). Returns false when
+    /// the shield does not support certified continuation or no continuation exists.
+    /// </summary>
+    bool TryCertifiedContinuation(
+        ShieldState state,
+        IReadOnlyList<AbstractEvent> rankedControllableEvents,
+        out AbstractEvent? continuation,
+        out bool outsideEnvelope)
+    {
+        continuation = null;
+        outsideEnvelope = false;
+        return false;
+    }
 }
 
 /// <summary>Per-episode telemetry collected when running a policy with an <see cref="IShield"/>.</summary>
@@ -90,7 +109,10 @@ public enum ShieldEmptyMaskPolicy
     StrictAbort = 0,
 
     /// <summary>Explicit fail-open contract: execute the top-ranked controllable action and log a ForcedBypass + shield-override violation.</summary>
-    FailOpenWithOverride = 1
+    FailOpenWithOverride = 1,
+
+    /// <summary>Strict zero-bypass contract that, instead of aborting, executes the shield's certified continuation (T3b) and counts it when outside the envelope.</summary>
+    CertifiedContinuation = 2
 }
 
 public sealed class ShieldRunMetrics
@@ -121,6 +143,15 @@ public sealed class ShieldRunMetrics
 
     /// <summary>Explicit count of fail-open override violations (each ForcedBypass is counted as a violated shield decision).</summary>
     public int ShieldOverrideViolations { get; set; }
+
+    /// <summary>Number of executed controllable decisions admitted outside the envelope (ranked recovery with positive excess, or certified continuation outside the envelope).</summary>
+    public int OutsideEnvelopeDecisions { get; set; }
+
+    /// <summary>Number of executed certified continuations selected when the ranked mask was empty and no uncontrollable completion was active.</summary>
+    public int CertifiedContinuations { get; set; }
+
+    /// <summary>Number of controllable decisions executed by the shield (denominator of the outside-envelope decision rate).</summary>
+    public int ExecutedControllableDecisions { get; set; }
 
     /// <summary>Number of realized checkpoints where the actual state exceeded the certified envelope.</summary>
     public int EnvelopeViolations { get; set; }

@@ -112,6 +112,33 @@ public sealed class UltraDesMaxPlusShieldAdapter : IShield
             _formalState.HasActiveUncontrollableTasks);
     }
 
+
+    /// <summary>Whether this adapter was built with certified continuation (T3b) enabled.</summary>
+    public bool CertifiedContinuationEnabled => _inner.Options.AllowCertifiedContinuation && _inner.Options.CertifiedSubAutomaton is not null;
+
+    /// <summary>Number of certified continuations admitted outside the envelope by the formal shield.</summary>
+    public int OutsideEnvelopeContinuationCount => _inner.MonitorStats.OutsideEnvelopeContinuationCount;
+
+    /// <inheritdoc/>
+    public bool TryCertifiedContinuation(
+        ShieldState state,
+        IReadOnlyList<AbstractEvent> rankedControllableEvents,
+        out AbstractEvent? continuation,
+        out bool outsideEnvelope)
+    {
+        continuation = null;
+        outsideEnvelope = false;
+        if (!CertifiedContinuationEnabled) return false;
+        var ranked = rankedControllableEvents.Where(e => e.IsControllable).ToArray();
+        var mask = _inner.Mask(ToFormal(state), ranked, allowWait: true);
+        if (mask.SelectedEvent is null || mask.ShouldWait) return false;
+        continuation = mask.SelectedEvent;
+        outsideEnvelope = mask.IsOutsideEnvelope
+            || mask.SelectedDecision is { } sd && (sd.Verdict == FormalVerdict.AllowedOutsideEnvelope
+                || !double.IsFinite(sd.EnvelopeExcess) || sd.EnvelopeExcess > _inner.Options.Tolerance);
+        return true;
+    }
+
     /// <inheritdoc/>
     public ShieldDecision Monitor(ShieldState state, AbstractEvent proposedEvent)
     {
@@ -151,6 +178,7 @@ public sealed class UltraDesMaxPlusShieldAdapter : IShield
             FormalVerdict.DeniedDisabled => ShieldVerdict.DeniedDisabled,
             FormalVerdict.DeniedBlocking => ShieldVerdict.DeniedBlocking,
             FormalVerdict.DeniedNoProgress => ShieldVerdict.DeniedNoProgress,
+            FormalVerdict.AllowedOutsideEnvelope => ShieldVerdict.AllowedOutsideEnvelope,
             _ => ShieldVerdict.DeniedEnvelope
         },
         d.GuaranteedRate, d.CertifiedPeriod, d.EnvelopeExcess, d.FallbackEvent, d.IsProbabilistic, d.ConfidenceLevel);
@@ -300,19 +328,52 @@ public static class FmsFormalShieldFactory
         CoupledFmsReference reference,
         SustainableRateCertificate certificate,
         int targetBatches,
-        bool allowRecovery = true)
+        bool allowRecovery = true,
+        bool certifiedContinuation = false)
     {
+        certifiedContinuation = certifiedContinuation || EnableCertifiedContinuationByDefault;
+        var options = new EventShieldOptions(
+            BatchStartEvents: reference.BatchStarts,
+            BatchSizeInEvents: 44,
+            TargetBatches: targetBatches,
+            AllowExcessNonIncreasingRecovery: allowRecovery);
+        if (certifiedContinuation)
+        {
+            options = options with
+            {
+                AllowCertifiedContinuation = true,
+                CertifiedSubAutomaton = MonolithicCertifiedGraph(fms)
+            };
+        }
         var inner = new FormalShield(
             certificate,
             fms.Supervisor,
             reference.CoupledModel,
-            new EventShieldOptions(
-                BatchStartEvents: reference.BatchStarts,
-                BatchSizeInEvents: 44,
-                TargetBatches: targetBatches,
-                AllowExcessNonIncreasingRecovery: allowRecovery),
+            options,
             certifiedContinuationOrder: reference.SteadyStateCycle);
         return new UltraDesMaxPlusShieldAdapter(inner, fms.InitialState);
+    }
+
+
+    /// <summary>When true, coupled adapters enable T3b certified continuation unless the caller opts in explicitly.</summary>
+    public static bool EnableCertifiedContinuationByDefault;
+
+    private static CertifiedSubAutomaton? _monolithicGraph;
+    private static UltraDES.DeterministicFiniteAutomaton? _monolithicGraphSupervisor;
+    private static readonly object GraphLock = new();
+
+    /// <summary>Certified graph of the monolithic FMS supervisor (every supervised edge retained), built once per supervisor instance.</summary>
+    public static CertifiedSubAutomaton MonolithicCertifiedGraph(FlexibleManufacturingSystem fms)
+    {
+        lock (GraphLock)
+        {
+            if (_monolithicGraph is null || !ReferenceEquals(_monolithicGraphSupervisor, fms.Supervisor))
+            {
+                _monolithicGraph = CertifiedSubAutomaton.FromMonolithicSupervisor(fms.Supervisor, (_, _, _) => true);
+                _monolithicGraphSupervisor = fms.Supervisor;
+            }
+            return _monolithicGraph;
+        }
     }
 
     private static Dictionary<AbstractEvent, HeapPiece> BuildSingleSlotPieces(IReadOnlyDictionary<int, AbstractEvent> e) => new()

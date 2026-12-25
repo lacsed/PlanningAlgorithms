@@ -487,6 +487,11 @@ public static class AdaptiveTimedSequenceGeneration
                 if (decision.Allowed)
                 {
                     chosen = e;
+                    if (shieldMetrics is not null &&
+                        (decision.Verdict == ShieldVerdict.AllowedOutsideEnvelope
+                         || !double.IsFinite(decision.EnvelopeExcess)
+                         || decision.EnvelopeExcess > 1e-9))
+                        shieldMetrics.OutsideEnvelopeDecisions++;
                     break;
                 }
 
@@ -508,6 +513,30 @@ public static class AdaptiveTimedSequenceGeneration
                     .OrderBy(e => scheduler[e]).ThenBy(e => e.ToString(), StringComparer.Ordinal).FirstOrDefault();
                 if (chosen is not null && firstFeasibleControllable is not null && shield is not null && !passiveMonitorOnly && shieldMetrics is not null)
                     shieldMetrics.WaitFallbacks++;
+            }
+            // Certified continuation (T3b): empty ranked mask, no active uncontrollable completion.
+            // Execute the shield's rank-descending continuation; never fall back to a denied policy proposal.
+            if (chosen is null && firstFeasibleControllable is not null
+                && shield is not null && shieldState is not null && !passiveMonitorOnly
+                && emptyMaskPolicy == ShieldEmptyMaskPolicy.CertifiedContinuation)
+            {
+                var rankedCtrls = ranking.Where(r => r.Event.IsControllable && timed.Contains(r.Event) && remaining.CanFire(r.Event))
+                    .Select(r => r.Event).ToArray();
+                if (shield.TryCertifiedContinuation(shieldState, rankedCtrls, out var continuation, out bool outside)
+                    && continuation is not null && enabled.ContainsKey(continuation) && continuation.IsControllable && timed.Contains(continuation) && remaining.CanFire(continuation))
+                {
+                    chosen = continuation;
+                    if (shieldMetrics is not null)
+                    {
+                        shieldMetrics.CertifiedContinuations++;
+                        if (outside) shieldMetrics.OutsideEnvelopeDecisions++;
+                    }
+                }
+                else
+                {
+                    if (shieldMetrics is not null) shieldMetrics.StrictShieldAborts++;
+                    break;
+                }
             }
             // Explicit empty-mask contract: StrictAbort never executes a denied action; FailOpenWithOverride logs an explicit shield-override violation.
             if (chosen is null && firstFeasibleControllable is not null)
@@ -558,6 +587,8 @@ public static class AdaptiveTimedSequenceGeneration
                         startTimes[end] = nextScheduler.ElapsedTime;
             }
 
+            if (chosen.IsControllable && shieldMetrics is not null && shield is not null && !passiveMonitorOnly)
+                shieldMetrics.ExecutedControllableDecisions++;
             sequence.Add(chosen);
             state = step(state, chosen);
             scheduler = nextScheduler;

@@ -27,15 +27,32 @@ public static class MaxPlusShieldBenchmark
     private const double TCrit29 = 2.04523; // t_{0.975, 29}
     private const double TCrit59 = 2.000995; // t_{0.975, 59}
 
+    /// <summary>Empty-mask contract used by every shielded run in this process.</summary>
+    internal static ShieldEmptyMaskPolicy ActiveEmptyMaskPolicy = ShieldEmptyMaskPolicy.StrictAbort;
+
+    /// <summary>Whether newly created coupled adapters enable T3b certified continuation.</summary>
+    internal static bool ActiveCertifiedContinuation;
+
     /// <summary>Runs the selected benchmark experiments and writes Markdown + CSV outputs.</summary>
     public static int Run(string[] args, TextWriter output)
     {
         string outDir = ReadString(args, "--out-dir") ?? "/workspace/maxplus_shield";
         Directory.CreateDirectory(outDir);
         bool runHoldoutOnly = args.Contains("--holdout-only");
-        bool runA = args.Contains("--exp-a") || (!runHoldoutOnly && !args.Contains("--exp-b") && !args.Contains("--exp-c"));
-        bool runC = args.Contains("--exp-c") || (!runHoldoutOnly && !args.Contains("--exp-a") && !args.Contains("--exp-b"));
-        bool runB = args.Contains("--exp-b") || (!runHoldoutOnly && !args.Contains("--exp-a") && !args.Contains("--exp-c"));
+        bool runV4 = args.Contains("--v4");
+        if (runV4)
+        {
+            ActiveEmptyMaskPolicy = ShieldEmptyMaskPolicy.CertifiedContinuation;
+            ActiveCertifiedContinuation = true;
+            FmsFormalShieldFactory.EnableCertifiedContinuationByDefault = true;
+            runHoldoutOnly = false;
+        }
+        bool runA = !runV4 && (args.Contains("--exp-a") || (!runHoldoutOnly && !args.Contains("--exp-b") && !args.Contains("--exp-c")));
+        bool runC = !runV4 && (args.Contains("--exp-c") || (!runHoldoutOnly && !args.Contains("--exp-a") && !args.Contains("--exp-b")));
+        bool runB = !runV4 && (args.Contains("--exp-b") || (!runHoldoutOnly && !args.Contains("--exp-a") && !args.Contains("--exp-c")));
+        bool runV4Holdout = runV4 && !args.Contains("--v4-skip-holdout");
+        if (runV4 && args.Contains("--v4-exp-c")) runC = true;
+        if (runV4 && args.Contains("--v4-exp-b")) runB = true;
 
         var fms = new FlexibleManufacturingSystem();
         var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
@@ -145,51 +162,57 @@ public static class MaxPlusShieldBenchmark
         output.WriteLine("|---:|---:|---:|---:|---:|");
         foreach (int b in new[] { 2, 4, 10 })
         {
-            var (_, uMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol));
+            var (uSeq, uMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol));
             var m0 = new ShieldRunMetrics();
-            var (_, s0) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol),
-                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[0].Cert, b), shieldMetrics: m0);
+            var (seq0, s0) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol),
+                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[0].Cert, b), shieldMetrics: m0,
+                emptyMaskPolicy: ActiveEmptyMaskPolicy);
             var m5 = new ShieldRunMetrics();
-            var (_, s5) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol),
-                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, b), shieldMetrics: m5);
+            var (seq5, s5) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol),
+                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, b), shieldMetrics: m5,
+                emptyMaskPolicy: ActiveEmptyMaskPolicy);
             var m10 = new ShieldRunMetrics();
-            var (_, s10) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol),
-                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[3].Cert, b), shieldMetrics: m10);
-            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"| {b} | {uMk:F2} | {s0:F2} ({100.0 * m0.InterventionRate:F2}%/{100.0 * m0.ViolationRate:F2}%) | {s5:F2} ({100.0 * m5.InterventionRate:F2}%/{100.0 * m5.ViolationRate:F2}%) | {s10:F2} ({100.0 * m10.InterventionRate:F2}%/{100.0 * m10.ViolationRate:F2}%) |"));
+            var (seq10, s10) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol),
+                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[3].Cert, b), shieldMetrics: m10,
+                emptyMaskPolicy: ActiveEmptyMaskPolicy);
+            static string NomCell(TimedSequence seq, double mk, ShieldRunMetrics m) =>
+                seq.Completed
+                    ? string.Create(CultureInfo.InvariantCulture, $"{mk:F2} ({100.0 * m.InterventionRate:F2}%/{100.0 * m.ViolationRate:F2}%; events={seq.Sequence.Length})")
+                    : string.Create(CultureInfo.InvariantCulture, $"INCOMPLETE (partial {mk:F2}; events={seq.Sequence.Length}; aborts={m.StrictShieldAborts})");
+            output.WriteLine($"| {b} | {(uSeq.Completed ? uMk.ToString("F2", CultureInfo.InvariantCulture) : "INCOMPLETE")} | {NomCell(seq0, s0, m0)} | {NomCell(seq5, s5, m5)} | {NomCell(seq10, s10, m10)} |");
         }
         output.WriteLine();
 
         var policies = new (string Name, bool IsSlowAdaptive, Func<int, int, IDurationModel?, Random?, Func<AbstractEvent, int, float>?, IShield?, ShieldRunMetrics?, bool, (TimedSequence Seq, double Mk)> Run)[]
         {
             ("Static W-MVI (gc=0.9999)", false, (b, _, dm, rng, ov, sh, met, passive) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(staticWmvi9999Sol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(staticWmvi9999Sol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive, emptyMaskPolicy: ActiveEmptyMaskPolicy)),
             ("Static MVI", false, (b, _, dm, rng, ov, sh, met, passive) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(staticMviSol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(staticMviSol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive, emptyMaskPolicy: ActiveEmptyMaskPolicy)),
             ("Static SMDP", false, (b, _, dm, rng, ov, sh, met, passive) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive, emptyMaskPolicy: ActiveEmptyMaskPolicy)),
             ("ASMDP Dur", true, (b, _, dm, rng, ov, sh, met, passive) =>
             {
                 var r = SemiMdpTimedSequenceGeneration.RunMonolithic(fms, b,
                     new SemiMdpConfig(Gamma: Gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
-                    dm, rng, ov, prebuiltModel: model, warmStartSolution: staticSmdpSol, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive);
+                    dm, rng, ov, prebuiltModel: model, warmStartSolution: staticSmdpSol, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive, emptyMaskPolicy: ActiveEmptyMaskPolicy);
                 return (r.Sequence, r.Makespan);
             }),
             ("ASMDP Hyb", true, (b, _, dm, rng, ov, sh, met, passive) =>
             {
                 var r = SemiMdpTimedSequenceGeneration.RunMonolithic(fms, b,
                     new SemiMdpConfig(Gamma: Gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.Hybrid)),
-                    dm, rng, ov, prebuiltModel: model, warmStartSolution: staticSmdpSol, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive);
+                    dm, rng, ov, prebuiltModel: model, warmStartSolution: staticSmdpSol, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive, emptyMaskPolicy: ActiveEmptyMaskPolicy);
                 return (r.Sequence, r.Makespan);
             }),
             ("FIFO (Weak)", false, (b, _, dm, rng, ov, sh, met, passive) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankFifo(), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankFifo(), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive, emptyMaskPolicy: ActiveEmptyMaskPolicy)),
             ("Random Uniform (Weak)", false, (b, polSeed, dm, rng, ov, sh, met, passive) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankRandom(new Random(polSeed)), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankRandom(new Random(polSeed)), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive, emptyMaskPolicy: ActiveEmptyMaskPolicy)),
             ("Early-RL MVI-3iter (Weak)", false, (b, _, dm, rng, ov, sh, met, passive) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(earlyRlMviSol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(earlyRlMviSol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive, emptyMaskPolicy: ActiveEmptyMaskPolicy)),
             ("Adversarial Worst-Q", false, (b, _, dm, rng, ov, sh, met, passive) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankAdversarialWorstQ(), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive))
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankAdversarialWorstQ(), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive, emptyMaskPolicy: ActiveEmptyMaskPolicy))
         };
 
         // Experiment (a): MC30 b=4 & b=10 + Holm-Bonferroni correction + n=60 fresh holdout validation
@@ -268,6 +291,31 @@ public static class MaxPlusShieldBenchmark
             PrintMcTable(output, "Exp (a) v3 — Prespecified Zero-Bypass StrictAbort Holdout (b = 10, n = 60, fresh seeds 300..359, API review/topic4-fixes 7c6751e)", holdoutRows, 60, 300);
         }
 
+        if (runV4Holdout)
+        {
+            var strongPolicies = policies.Where(p => p.Name is "Static W-MVI (gc=0.9999)" or "Static MVI" or "Static SMDP" or "Adversarial Worst-Q").ToArray();
+            var sidak17B10 = FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 10, 0.95, horizonOpsOverride: 10 * 17);
+            var holdoutConfigs = new List<(string Label, bool RunOnSlow, bool Passive, Func<IShield?> Factory)>
+            {
+                ("Unshielded (mon: eps=5%)", true, true, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, 10)),
+                ("Coupled eps=5% (CertifiedContinuation)", true, false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, 10)),
+                ("Coupled eps=20% (CertifiedContinuation)", true, false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[4].Cert, 10)),
+                ("Sidak Q95 (b=10; 17b full)", true, false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, sidak17B10, 10)),
+                ("T5c ratio screening Q95 (b=10; 14b)", true, false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, redHorB10, 10))
+            };
+            foreach (int startSeed in new[] { 300, 400 })
+            {
+                string csvName = $"holdout60_v4_seeds{startSeed}_{startSeed + 59}.csv";
+                string csvPath = Path.Combine(outDir, csvName);
+                if (File.Exists(csvPath)) throw new IOException($"Refusing to overwrite {csvPath}");
+                using var csvHoldout = new StreamWriter(csvPath, append: false);
+                csvHoldout.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses,Recoveries,DecisionMs,StrictShieldAborts,CertifiedContinuations,OutsideEnvelopeDecisions,ExecutedControllableDecisions");
+                var holdoutRows = CollectMcRows(strongPolicies, batch: 10, startSeed: startSeed, nSeeds: 60, holdoutConfigs, csvHoldout);
+                ApplyHolmBonferroni(holdoutRows);
+                PrintMcTable(output, $"Holdout v4 CertifiedContinuation (b = 10, n = 60, seeds {startSeed}..{startSeed + 59}, API review/topic4-fixes 260a784, zero bypass)", holdoutRows, 60, startSeed);
+            }
+        }
+
         // Experiment (c): Strong Regime Shifts & One-Shot Breakdowns (b = 10) — Deterministic + Stochastic MC30
         if (runC)
         {
@@ -315,6 +363,7 @@ public static class MaxPlusShieldBenchmark
         public double IntervRate, ViolRate;
         public int Blocks, NoProg, ForcedBypasses;
         public int WaitFallbacks;
+        public int StrictAborts, CertifiedContinuations, OutsideEnvelopeDecisions, ExecutedControllableDecisions;
         public double DiffMean, DiffHalfCi, TP, SignP, WilcoxonP, HolmTP = 1.0, HolmSignP = 1.0, HolmWilcP = 1.0;
         public int Wins, Ties, Losses;
     }
@@ -348,6 +397,10 @@ public static class MaxPlusShieldBenchmark
                 var recs = new int[nSeeds];
                 var decMs = new double[nSeeds];
                 var completed = new bool[nSeeds];
+                var aborts = new int[nSeeds];
+                var conts = new int[nSeeds];
+                var outside = new int[nSeeds];
+                var executed = new int[nSeeds];
 
                 Parallel.For(0, nSeeds, i =>
                 {
@@ -364,6 +417,10 @@ public static class MaxPlusShieldBenchmark
                     waits[i] = metrics.WaitFallbacks;
                     byps[i] = metrics.ForcedBypasses;
                     decMs[i] = metrics.TotalDecisionMilliseconds;
+                    aborts[i] = metrics.StrictShieldAborts;
+                    conts[i] = metrics.CertifiedContinuations;
+                    outside[i] = metrics.OutsideEnvelopeDecisions;
+                    executed[i] = metrics.ExecutedControllableDecisions;
 #if HAS_ULTRADES_MAXPLUS
                     if (shield is UltraDesMaxPlusShieldAdapter ad) recs[i] = ad.RecoveryCount;
 #endif
@@ -385,7 +442,11 @@ public static class MaxPlusShieldBenchmark
                         waits[i].ToString(CultureInfo.InvariantCulture),
                         byps[i].ToString(CultureInfo.InvariantCulture),
                         recs[i].ToString(CultureInfo.InvariantCulture),
-                        decMs[i].ToString("F4", CultureInfo.InvariantCulture)));
+                        decMs[i].ToString("F4", CultureInfo.InvariantCulture),
+                        aborts[i].ToString(CultureInfo.InvariantCulture),
+                        conts[i].ToString(CultureInfo.InvariantCulture),
+                        outside[i].ToString(CultureInfo.InvariantCulture),
+                        executed[i].ToString(CultureInfo.InvariantCulture)));
                 }
 
                 if (isBaseline) unshieldedMks = mks;
@@ -407,7 +468,11 @@ public static class MaxPlusShieldBenchmark
                     Blocks = completed.Count(c => !c),
                     NoProg = noProgs.Sum(),
                     ForcedBypasses = byps.Sum(),
-                    WaitFallbacks = waits.Sum()
+                    WaitFallbacks = waits.Sum(),
+                    StrictAborts = aborts.Sum(),
+                    CertifiedContinuations = conts.Sum(),
+                    OutsideEnvelopeDecisions = outside.Sum(),
+                    ExecutedControllableDecisions = executed.Sum()
                 };
 
                 if (!isBaseline && unshieldedMks is not null && row.Blocks == 0)
@@ -456,8 +521,8 @@ public static class MaxPlusShieldBenchmark
     private static void PrintMcTable(TextWriter output, string title, List<McRowResult> rows, int nSeeds, int startSeed)
     {
         output.WriteLine($"## {title} (n = {nSeeds}, seeds {startSeed}..{startSeed + nSeeds - 1}, TruncatedNormal CV=0.35 on [0.2, 3.0], Exact Empirical ES95)");
-        output.WriteLine("| Policy | Shield Config | Makespan (Mean +- SD) | ES95 | Throughput (b/s) | Interv. % | Viol. % | Abort/Wait/Byp | Paired Diff vs Unshielded (95% t-CI) | W/T/L | t p (Holm) | Sign p (Holm) | Wilc p (Holm) |");
-        output.WriteLine("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        output.WriteLine("| Policy | Shield Config | Makespan (Mean +- SD) | ES95 | Throughput (b/s) | Interv. % | Viol. % | Incomplete/Wait/Byp | StrictAborts | Continuations | OutsideEnv decisions | OutsideEnv rate | Paired Diff vs Unshielded (95% t-CI) | W/T/L | t p (Holm) | Sign p (Holm) | Wilc p (Holm) |");
+        output.WriteLine("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         foreach (var r in rows)
         {
             bool inc = r.Blocks > 0;
@@ -473,7 +538,7 @@ public static class MaxPlusShieldBenchmark
             string pSign = (r.IsBaseline || inc) ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.SignP:F4} ({r.HolmSignP:F4})");
             string pWilc = (r.IsBaseline || inc) ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.WilcoxonP:F4} ({r.HolmWilcP:F4})");
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"| {r.Policy} | {r.ShieldConfig} | {mkStr} | {esStr} | {tpStr} | {100.0 * r.IntervRate:F2}% | {100.0 * r.ViolRate:F2}% | {r.Blocks}/{r.WaitFallbacks}/{r.ForcedBypasses} | {diffStr} | {wtlStr} | {pT} | {pSign} | {pWilc} |"));
+                $"| {r.Policy} | {r.ShieldConfig} | {mkStr} | {esStr} | {tpStr} | {100.0 * r.IntervRate:F2}% | {100.0 * r.ViolRate:F2}% | {r.Blocks}/{r.WaitFallbacks}/{r.ForcedBypasses} | {r.StrictAborts} | {r.CertifiedContinuations} | {r.OutsideEnvelopeDecisions} | {(r.ExecutedControllableDecisions == 0 ? 0.0 : 100.0 * r.OutsideEnvelopeDecisions / r.ExecutedControllableDecisions):F2}% | {diffStr} | {wtlStr} | {pT} | {pSign} | {pWilc} |"));
         }
         output.WriteLine();
     }
@@ -782,7 +847,14 @@ public static class MaxPlusShieldBenchmark
                                     if (dec.Allowed)
                                     {
                                         allowedForTarget.Add(ordered[k]);
-                                        chosen ??= ordered[k];
+                                        if (chosen is null)
+                                        {
+                                            chosen = ordered[k];
+                                            if (dec.Verdict == ShieldVerdict.AllowedOutsideEnvelope
+                                                || !double.IsFinite(dec.EnvelopeExcess)
+                                                || dec.EnvelopeExcess > 1e-9)
+                                                metrics.OutsideEnvelopeDecisions++;
+                                        }
                                     }
                                     else
                                     {
@@ -801,12 +873,25 @@ public static class MaxPlusShieldBenchmark
                                 metrics.WaitFallbacks++;
                             if (chosen is null && feasibleCtrls.Length > 0)
                             {
-                                if (isShielded)
+                                if (isShielded && ActiveEmptyMaskPolicy == ShieldEmptyMaskPolicy.CertifiedContinuation
+                                    && shield.TryCertifiedContinuation(shieldState, feasibleCtrls, out var continuation, out bool outside)
+                                    && continuation is not null && enabled.ContainsKey(continuation) && continuation.IsControllable
+                                    && timed.Contains(continuation) && remaining.CanFire(continuation))
+                                {
+                                    chosen = continuation;
+                                    metrics.CertifiedContinuations++;
+                                    if (outside) metrics.OutsideEnvelopeDecisions++;
+                                    allowedForTarget = [continuation];
+                                }
+                                else if (isShielded)
                                 {
                                     metrics.StrictShieldAborts++;
-                                    break; // StrictAbort: zero bypass, never execute or bootstrap a prohibited action
+                                    break; // zero bypass: never execute or bootstrap a prohibited action
                                 }
-                                chosen = feasibleCtrls[0];
+                                else
+                                {
+                                    chosen = feasibleCtrls[0];
+                                }
                             }
                         }
                         if (chosen is null) break;
@@ -879,7 +964,7 @@ public static class MaxPlusShieldBenchmark
                     var (uSeq, uMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
                         fms, batch, greedyRank, dm, new Random(100 + i),
                         shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, certEps5, batch),
-                        shieldMetrics: uMet, passiveMonitorOnly: true);
+                        shieldMetrics: uMet, passiveMonitorOnly: true, emptyMaskPolicy: ActiveEmptyMaskPolicy);
                     evalUnshMks[s, i] = uMk;
                     evalUnshComp[s, i] = uSeq.Completed;
                     evalUnshViol[s, i] = uMet.ViolationRate;
@@ -888,7 +973,7 @@ public static class MaxPlusShieldBenchmark
                     var (sSeq, sMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
                         fms, batch, greedyRank, dm, new Random(100 + i),
                         shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, certEps5, batch),
-                        shieldMetrics: sMet, passiveMonitorOnly: false);
+                        shieldMetrics: sMet, passiveMonitorOnly: false, emptyMaskPolicy: ActiveEmptyMaskPolicy);
                     evalShMks[s, i] = sMk;
                     evalShComp[s, i] = sSeq.Completed;
                     evalShInterv[s, i] = sMet.InterventionRate;

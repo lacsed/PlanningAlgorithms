@@ -195,6 +195,112 @@ public sealed class MaxPlusShieldTests
         Assert.Equal(sMetrics.ForcedBypasses, sMetrics.ShieldOverrideViolations);
         Assert.InRange(sMk / uMk, 0.90, 1.10);
     }
+
+    [Fact]
+    public void NominalB2Eps5StrictAbortIsIncompleteAndCertifiedContinuationRestores429With88Events()
+    {
+        var fms = new FlexibleManufacturingSystem();
+        var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
+        var coupled = FmsFormalShieldFactory.BuildCoupledFmsReference(fms, model);
+        var cert5 = FmsFormalShieldFactory.BuildCoupledNominalCertificate(coupled, 0.05);
+        var nomDurs = SemiMdpValueIterationSolver.ExtractNominalDurations(fms, model.Events);
+        var isUnctrl = model.Events.Select(e => !e.IsControllable).ToArray();
+        var nomRates = SemiMdpValueIterationSolver.RatesFromDurations(nomDurs, isUnctrl);
+        double beta = SemiMdpValueIterationSolver.CalibrateBeta(nomDurs, isUnctrl, 0.7);
+        var smdpSol = SemiMdpValueIterationSolver.Solve(model, nomRates, beta, tolerance: 1e-10);
+        Func<AbstractState, System.Collections.Generic.IReadOnlyList<(AbstractEvent Event, double Value)>> rank =
+            st => model.TryGetIndex(st, out int idx) ? smdpSol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray() : [];
+
+        var strict = new ShieldRunMetrics();
+        var (strictSeq, strictMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+            fms, 2, rank,
+            shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert5, 2),
+            shieldMetrics: strict,
+            emptyMaskPolicy: ShieldEmptyMaskPolicy.StrictAbort);
+        Assert.False(strictSeq.Completed);
+        Assert.Equal(1, strict.StrictShieldAborts);
+        Assert.Equal(86, strictSeq.Sequence.Length);
+        Assert.Equal(389.0, strictMk, 6);
+
+        var cont = new ShieldRunMetrics();
+        var (contSeq, contMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+            fms, 2, rank,
+            shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert5, 2, certifiedContinuation: true),
+            shieldMetrics: cont,
+            emptyMaskPolicy: ShieldEmptyMaskPolicy.CertifiedContinuation);
+        Assert.True(contSeq.Completed);
+        Assert.Equal(88, contSeq.Sequence.Length);
+        Assert.Equal(429.0, contMk, 6);
+        Assert.Equal(0, cont.StrictShieldAborts);
+        Assert.Equal(0, cont.ForcedBypasses);
+        Assert.Equal(1, cont.CertifiedContinuations);
+    }
+
+    [Fact]
+    public void CertifiedContinuationCompletesWithoutBypassAndCountsOutsideEnvelopeDecisions()
+    {
+        var fms = new FlexibleManufacturingSystem();
+        var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
+        var coupled = FmsFormalShieldFactory.BuildCoupledFmsReference(fms, model);
+        var cert5 = FmsFormalShieldFactory.BuildCoupledNominalCertificate(coupled, 0.05);
+
+        var off = FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert5, 10);
+        Assert.False(off.CertifiedContinuationEnabled);
+        var on = FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert5, 10, certifiedContinuation: true);
+        Assert.True(on.CertifiedContinuationEnabled);
+
+        var nomDurs = SemiMdpValueIterationSolver.ExtractNominalDurations(fms, model.Events);
+        var isUnctrl = model.Events.Select(e => !e.IsControllable).ToArray();
+        var nomRates = SemiMdpValueIterationSolver.RatesFromDurations(nomDurs, isUnctrl);
+        double beta = SemiMdpValueIterationSolver.CalibrateBeta(nomDurs, isUnctrl, 0.7);
+        var smdpSol = SemiMdpValueIterationSolver.Solve(model, nomRates, beta, tolerance: 1e-10);
+        Func<AbstractState, System.Collections.Generic.IReadOnlyList<(AbstractEvent Event, double Value)>> smdp =
+            st => model.TryGetIndex(st, out int idx) ? smdpSol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray() : [];
+        Func<AbstractState, System.Collections.Generic.IReadOnlyList<(AbstractEvent Event, double Value)>> worst =
+            st =>
+            {
+                if (!model.TryGetIndex(st, out int idx)) return [];
+                return smdpSol.RankedActions(idx)
+                    .Where(r => model.Events[r.EventId].IsControllable)
+                    .OrderBy(r => r.Value)
+                    .Select(r => (model.Events[r.EventId], r.Value))
+                    .ToArray();
+            };
+
+        var dm = new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f);
+        int strictAborts = 0;
+        int continuationAborts = 0;
+        int continuations = 0;
+        int bypasses = 0;
+        foreach (var rank in new[] { smdp, worst })
+        {
+            for (int seed = 300; seed < 312; seed++)
+            {
+                var strict = new ShieldRunMetrics();
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+                    fms, 10, rank, dm, new Random(seed),
+                    shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert5, 10),
+                    shieldMetrics: strict,
+                    emptyMaskPolicy: ShieldEmptyMaskPolicy.StrictAbort);
+                strictAborts += strict.StrictShieldAborts;
+
+                var cont = new ShieldRunMetrics();
+                var (seq, _) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+                    fms, 10, rank, dm, new Random(seed),
+                    shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert5, 10, certifiedContinuation: true),
+                    shieldMetrics: cont,
+                    emptyMaskPolicy: ShieldEmptyMaskPolicy.CertifiedContinuation);
+                continuationAborts += cont.StrictShieldAborts;
+                continuations += cont.CertifiedContinuations;
+                bypasses += cont.ForcedBypasses + cont.ShieldOverrideViolations;
+                Assert.True(seq.Completed || cont.StrictShieldAborts > 0);
+                Assert.Equal(0, cont.ForcedBypasses);
+            }
+        }
+        Assert.Equal(0, bypasses);
+        Assert.Equal(0, continuationAborts);
+        Assert.True(continuations > 0 || strictAborts == 0);
+    }
 #endif
 
     [Fact]
