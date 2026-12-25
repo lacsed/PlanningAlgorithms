@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Linq;
+using PlanningAlgorithms.Shield;
 
 namespace PlanningAlgorithms;
 
@@ -12,8 +13,10 @@ internal static class Program
             ? ModularMdpBenchmark.Run(args, Console.Out)
             : args.Contains("--adaptive-mdp-benchmark")
                 ? AdaptiveMdpBenchmark.Run(args, Console.Out)
-                : args.Contains("--smdp-benchmark")
-                    ? SemiMdpBenchmark.Run(args, Console.Out)
+                : args.Contains("--shield-benchmark")
+                    ? MaxPlusShieldBenchmark.Run(args, Console.Out)
+                    : args.Contains("--smdp-benchmark")
+                        ? SemiMdpBenchmark.Run(args, Console.Out)
                     : BenchmarkRunner.Run(args, Console.Out, Console.Error);
 }
 

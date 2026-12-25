@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using PlanningAlgorithms.Core;
+using PlanningAlgorithms.Shield;
 using PlanningDES;
 using UltraDES;
 
@@ -304,7 +305,9 @@ public static class AdaptiveTimedSequenceGeneration
         IDurationModel? durationModel = null,
         Random? rng = null,
         Func<AbstractEvent, int, float>? dynamicDurationOverride = null,
-        int maxSteps = 1_000_000)
+        int maxSteps = 1_000_000,
+        IShield? shield = null,
+        ShieldRunMetrics? shieldMetrics = null)
     {
         ArgumentNullException.ThrowIfNull(problem);
         ArgumentNullException.ThrowIfNull(rank);
@@ -325,7 +328,9 @@ public static class AdaptiveTimedSequenceGeneration
             durationModel,
             rng,
             dynamicDurationOverride,
-            maxSteps);
+            maxSteps,
+            shield,
+            shieldMetrics);
         return (seq, makespan);
     }
 
@@ -381,7 +386,9 @@ public static class AdaptiveTimedSequenceGeneration
         IDurationModel? durationModel,
         Random? rng,
         Func<AbstractEvent, int, float>? dynamicDurationOverride,
-        int maxSteps)
+        int maxSteps,
+        IShield? shield = null,
+        ShieldRunMetrics? shieldMetrics = null)
         where TState : class
     {
         var state = initial;
@@ -390,6 +397,18 @@ public static class AdaptiveTimedSequenceGeneration
         var decisions = new List<(string, (AbstractEvent, double)[])>();
         var startTimes = new Dictionary<AbstractEvent, float>();
         int uncontrollableCount = 0;
+
+        ShieldState? shieldState = null;
+        if (shield is not null && initial is AbstractState initAbs)
+        {
+            if (shield is FmsMaxPlusShield fmsShield) fmsShield.ResetEpisode();
+            shieldState = new ShieldState(
+                initAbs,
+                FmsMaxPlusShield.ExtractResourceDates(scheduler),
+                new int[8],
+                0,
+                scheduler.ElapsedTime);
+        }
 
         foreach (var (ev, clock) in scheduler.ActiveClocks)
             if (!ev.IsControllable && float.IsFinite(clock))
@@ -418,14 +437,54 @@ public static class AdaptiveTimedSequenceGeneration
             var timed = scheduler.Enabled;
 
             AbstractEvent? chosen = null;
+            AbstractEvent? firstFeasibleControllable = null;
+            bool countedDecision = false;
             foreach (var (e, _) in ranking)
             {
                 if (!e.IsControllable) break; // dynamic truncation: wait for the plant
-                if (timed.Contains(e) && remaining.CanFire(e)) { chosen = e; break; }
+                if (!timed.Contains(e) || !remaining.CanFire(e)) continue;
+
+                firstFeasibleControllable ??= e;
+                if (shield is null || shieldState is null)
+                {
+                    chosen = e;
+                    break;
+                }
+
+                if (!countedDecision && shieldMetrics is not null)
+                {
+                    shieldMetrics.TotalDecisions++;
+                    countedDecision = true;
+                }
+
+                var evalSw = shieldMetrics is not null ? Stopwatch.StartNew() : null;
+                var decision = shield.Evaluate(shieldState, e);
+                if (evalSw is not null && shieldMetrics is not null)
+                {
+                    evalSw.Stop();
+                    shieldMetrics.TotalDecisionMilliseconds += evalSw.Elapsed.TotalMilliseconds;
+                }
+
+                if (decision.Allowed)
+                {
+                    chosen = e;
+                    break;
+                }
+
+                if (shieldMetrics is not null)
+                {
+                    if (Equals(e, firstFeasibleControllable)) shieldMetrics.Interventions++;
+                    if (decision.Verdict is ShieldVerdict.DeniedBlocking or ShieldVerdict.DeniedDisabled)
+                        shieldMetrics.LivenessRejections++;
+                    else if (decision.Verdict is ShieldVerdict.DeniedEnvelope or ShieldVerdict.DeniedNotCertified)
+                        shieldMetrics.RateEnvelopeRejections++;
+                }
             }
 
             chosen ??= enabled.Keys.Where(e => !e.IsControllable && timed.Contains(e))
                 .OrderBy(e => scheduler[e]).ThenBy(e => e.ToString(), StringComparer.Ordinal).FirstOrDefault();
+            // Hard liveness guard: if no uncontrollable event is active, never allow the shield to deadlock.
+            chosen ??= firstFeasibleControllable;
             if (chosen is null) break;
 
             // Capture enabled uncontrollable events before advancing, for competing-risks observation.
@@ -464,6 +523,31 @@ public static class AdaptiveTimedSequenceGeneration
             state = step(state, chosen);
             scheduler = nextScheduler;
             if (chosen.IsControllable) remaining = remaining.Update(chosen);
+
+            if (shield is not null && shieldState is not null && state is AbstractState nextAbs)
+            {
+                shieldState = shield.Advance(
+                    shieldState,
+                    chosen,
+                    FmsMaxPlusShield.ExtractResourceDates(scheduler),
+                    null,
+                    nextAbs,
+                    scheduler.ElapsedTime,
+                    null);
+
+                if (!chosen.IsControllable && shieldMetrics is not null)
+                {
+                    var mon = shield.Monitor(shieldState, chosen);
+                    shieldMetrics.Checkpoints++;
+                    if (mon.EnvelopeExcess > 1e-6)
+                    {
+                        shieldMetrics.EnvelopeViolations++;
+                        double exPeriods = mon.CertifiedPeriod > 0 ? mon.EnvelopeExcess / mon.CertifiedPeriod : 0.0;
+                        if (exPeriods > shieldMetrics.MaxEnvelopeExcessInPeriods)
+                            shieldMetrics.MaxEnvelopeExcessInPeriods = exPeriods;
+                    }
+                }
+            }
 
             if (!chosen.IsControllable && onUncontrollable is not null && enabledUncontrollables is not null)
                 onUncontrollable(chosen, enabledUncontrollables, observedDuration, scheduler.ElapsedTime);
