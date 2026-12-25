@@ -19,7 +19,10 @@ public enum ShieldVerdict
     DeniedDisabled,
 
     /// <summary>Candidate event would lead to a blocking or dead-end state.</summary>
-    DeniedBlocking
+    DeniedBlocking,
+
+    /// <summary>Candidate event would leave no way to make progress.</summary>
+    DeniedNoProgress
 }
 
 /// <summary>
@@ -45,7 +48,8 @@ public sealed record ShieldState(
     double[] ResourceDates,
     int[] BufferOccupancies,
     int CompletedBatches,
-    double CurrentTime);
+    double CurrentTime,
+    bool HasActiveUncontrollableTasks = false);
 
 /// <summary>
 /// Adapter interface matching the agreed <c>UltraDES.MaxPlus.Shielding.SustainableRateShield</c> API
@@ -89,6 +93,9 @@ public sealed class ShieldRunMetrics
 
     /// <summary>Number of candidate evaluations rejected for supervisor liveness / blocking.</summary>
     public int LivenessRejections { get; set; }
+
+    /// <summary>Number of candidate evaluations rejected with <see cref="ShieldVerdict.DeniedNoProgress"/>.</summary>
+    public int NoProgressRejections { get; set; }
 
     /// <summary>Number of candidate evaluations rejected for violating the max-plus rate envelope.</summary>
     public int RateEnvelopeRejections { get; set; }

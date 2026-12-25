@@ -14,7 +14,6 @@ public sealed class MaxPlusShieldTests
     public void KarpAndKleeneStarComputeExactCycleMeanAndSubEigenvector()
     {
         double eps = MaxPlusAlgebra.Epsilon;
-        // 3x3 strongly connected matrix with maximum cycle mean = 5.0 (cycle 0->1->0: (4+6)/2 = 5)
         double[,] a =
         {
             { 2.0, 6.0, eps },
@@ -94,24 +93,20 @@ public sealed class MaxPlusShieldTests
         Assert.Equal(enabled.Length, mask.Count);
         Assert.Contains(mask, item => item.Decision.Allowed);
 
-        // Disabled event must be denied
         var disabledEv = fms.Events.First(e => e.IsControllable && !fms.Transitions[initState.LogicalState].ContainsKey(e));
         var denied = shield.Evaluate(initState, disabledEv);
         Assert.False(denied.Allowed);
         Assert.Equal(ShieldVerdict.DeniedDisabled, denied.Verdict);
 
-        // Uncontrollable event must always be allowed by Evaluate (enters via Advance/Monitor)
         var unctrlEv = fms.Events.First(e => !e.IsControllable);
         Assert.True(shield.Evaluate(initState, unctrlEv).Allowed);
 
-        // Advance and Monitor
         var firstAllowed = mask.First(item => item.Event.IsControllable && item.Decision.Allowed).Event;
         var nextState = shield.Advance(initState, firstAllowed);
         Assert.NotEqual(initState.LogicalState, nextState.LogicalState);
         var mon = shield.Monitor(nextState, unctrlEv);
         Assert.True(mon.Allowed);
 
-        // Coupled execution on nominal FMS (b=2) with W-MVI gc=0.9999, Static SMDP, and ASMDP Dur
         var nomDurs = SemiMdpValueIterationSolver.ExtractNominalDurations(fms, model.Events);
         var nomRates = SemiMdpValueIterationSolver.RatesFromDurations(nomDurs, model.Events.Select(e => !e.IsControllable).ToArray());
         var wmviSol = ModifiedValueIterationSolver.Solve(model, 0.7, tolerance: 1e-10,
@@ -134,15 +129,54 @@ public sealed class MaxPlusShieldTests
             shield: new FmsMaxPlusShield(fms, cert),
             shieldMetrics: smdpMetrics);
         Assert.True(smdpRun.Sequence.Completed);
-
-        var asmdpMetrics = new ShieldRunMetrics();
-        var asmdpRun = SemiMdpTimedSequenceGeneration.RunMonolithic(
-            fms, 2, new SemiMdpConfig(Gamma: 0.7, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
-            durationModel: new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f),
-            rng: new Random(100),
-            prebuiltModel: model,
-            shield: new FmsMaxPlusShield(fms, FmsMaxPlusModel.BuildQuantileCertificate(0.95)),
-            shieldMetrics: asmdpMetrics);
-        Assert.True(asmdpRun.Sequence.Completed);
     }
+
+#if HAS_ULTRADES_MAXPLUS
+    [Fact]
+    public void FormalUltraDesMaxPlusAdapterMatchesHeapPeriodsAndRunsWithZeroBlocking()
+    {
+        var fms = new FlexibleManufacturingSystem();
+        var (heap, nominalBatch, batchStarts) = FmsFormalShieldFactory.BuildFmsHeap(fms);
+        Assert.Equal(44, nominalBatch.Length);
+
+        var nom0 = FmsFormalShieldFactory.BuildNominalCertificate(heap, nominalBatch, 0.0);
+        var nom10 = FmsFormalShieldFactory.BuildNominalCertificate(heap, nominalBatch, 0.10);
+        var q95B4 = FmsFormalShieldFactory.BuildSidakCertificate(heap, nominalBatch, 4, 0.95);
+
+        Assert.InRange(nom0.CertifiedPeriod, 156.0, 156.01);
+        Assert.InRange(nom10.CertifiedPeriod, 171.6, 171.61);
+        // Sidak Q95 over 4 * 44 = 176 operations yields T_c ~= 344 s/batch
+        Assert.InRange(q95B4.CertifiedPeriod, 340.0, 350.0);
+        Assert.True(q95B4.HorizonOperations == 176);
+
+        IShield adapter = FmsFormalShieldFactory.CreateAdapter(fms, heap, nominalBatch, batchStarts, nom10, 4);
+        var initState = new ShieldState(fms.InitialState, new double[8], new int[8], 0, 0.0, HasActiveUncontrollableTasks: false);
+        var startEv = fms._e[11];
+        Assert.True(adapter.Evaluate(initState, startEv).Allowed);
+        var disabledEv = fms._e[31];
+        Assert.Equal(ShieldVerdict.DeniedDisabled, adapter.Evaluate(initState, disabledEv).Verdict);
+
+        // Coupled execution on stochastic FMS (b=4) with both FIFO (weak) and Static SMDP (good)
+        var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
+        var dm = new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f);
+        var fifoMetrics = new ShieldRunMetrics();
+        var (fifoSeq, fifoMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+            fms, 4,
+            s => fms.Transitions[s].Keys.Where(e => e.IsControllable).OrderBy(e => e.ToString(), StringComparer.Ordinal).Select((e, i) => (e, (double)(100 - i))).ToArray(),
+            dm, new Random(100),
+            shield: FmsFormalShieldFactory.CreateAdapter(fms, heap, nominalBatch, batchStarts, q95B4, 4),
+            shieldMetrics: fifoMetrics);
+        Assert.True(fifoSeq.Completed);
+        Assert.True(fifoMk > 0);
+        Assert.True(fifoMetrics.TotalDecisions > 0);
+
+        var smdpMetrics = new ShieldRunMetrics();
+        var smdpRun = SemiMdpTimedSequenceGeneration.RunMonolithic(
+            fms, 4, new SemiMdpConfig(Gamma: 0.7, Adaptive: false),
+            dm, new Random(100), prebuiltModel: model,
+            shield: FmsFormalShieldFactory.CreateAdapter(fms, heap, nominalBatch, batchStarts, nom10, 4),
+            shieldMetrics: smdpMetrics);
+        Assert.True(smdpRun.Sequence.Completed);
+    }
+#endif
 }

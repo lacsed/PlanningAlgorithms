@@ -436,6 +436,19 @@ public static class AdaptiveTimedSequenceGeneration
             decisions.Add((state.ToString() ?? string.Empty, ranking));
             var timed = scheduler.Enabled;
 
+            if (shieldState is not null)
+            {
+                bool hasActiveUnctrl = false;
+                foreach (var (ev, rem) in scheduler.ActiveClocks)
+                    if (!ev.IsControllable && float.IsFinite(rem)) { hasActiveUnctrl = true; break; }
+                shieldState = shieldState with
+                {
+                    ResourceDates = FmsMaxPlusShield.ExtractResourceDates(scheduler),
+                    CurrentTime = scheduler.ElapsedTime,
+                    HasActiveUncontrollableTasks = hasActiveUnctrl
+                };
+            }
+
             AbstractEvent? chosen = null;
             AbstractEvent? firstFeasibleControllable = null;
             bool countedDecision = false;
@@ -474,7 +487,9 @@ public static class AdaptiveTimedSequenceGeneration
                 if (shieldMetrics is not null)
                 {
                     if (Equals(e, firstFeasibleControllable)) shieldMetrics.Interventions++;
-                    if (decision.Verdict is ShieldVerdict.DeniedBlocking or ShieldVerdict.DeniedDisabled)
+                    if (decision.Verdict == ShieldVerdict.DeniedNoProgress)
+                        shieldMetrics.NoProgressRejections++;
+                    else if (decision.Verdict is ShieldVerdict.DeniedBlocking or ShieldVerdict.DeniedDisabled)
                         shieldMetrics.LivenessRejections++;
                     else if (decision.Verdict is ShieldVerdict.DeniedEnvelope or ShieldVerdict.DeniedNotCertified)
                         shieldMetrics.RateEnvelopeRejections++;

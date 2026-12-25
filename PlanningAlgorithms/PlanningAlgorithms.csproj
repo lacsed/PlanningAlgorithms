@@ -10,9 +10,17 @@
     <Company>LACSED - UFMG</Company>
     <Authors>Developers and Researchers at LACSED</Authors>
     <Version>2.0.0</Version>
+    <UltraDesMaxPlusWorktree>/workspace/research/ultrades/topic4-maxplus-shield-wt</UltraDesMaxPlusWorktree>
+    <HasUltraDesMaxPlus Condition="Exists('$(UltraDesMaxPlusWorktree)/UltraDES/UltraDES.csproj') And Exists('$(UltraDesMaxPlusWorktree)/UltraDES.MaxPlus/UltraDES.MaxPlus.csproj')">true</HasUltraDesMaxPlus>
+    <DefineConstants Condition="'$(HasUltraDesMaxPlus)' == 'true'">$(DefineConstants);HAS_ULTRADES_MAXPLUS</DefineConstants>
   </PropertyGroup>
 
-  <ItemGroup>
+  <ItemGroup Condition="'$(HasUltraDesMaxPlus)' == 'true'">
+    <ProjectReference Include="$(UltraDesMaxPlusWorktree)/UltraDES/UltraDES.csproj" />
+    <ProjectReference Include="$(UltraDesMaxPlusWorktree)/UltraDES.MaxPlus/UltraDES.MaxPlus.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(HasUltraDesMaxPlus)' != 'true'">
     <PackageReference Include="UltraDES" Version="3.1.2" />
   </ItemGroup>
 
