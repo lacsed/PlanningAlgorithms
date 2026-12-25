@@ -219,7 +219,7 @@ public static class MaxPlusShieldBenchmark
         if (runA)
         {
             using var csvA = new StreamWriter(Path.Combine(outDir, "exp_a_mc30.csv"), append: false);
-            csvA.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses,Recoveries,DecisionMs");
+            csvA.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses,Recoveries,DecisionMs,StrictShieldAborts,CertifiedContinuations,OutsideEnvelopeDecisions,ExecutedControllableDecisions");
 
             var b4Configs = new List<(string Label, bool RunOnSlow, bool Passive, Func<IShield?> Factory)>
             {
@@ -257,7 +257,7 @@ public static class MaxPlusShieldBenchmark
 
             // Prespecified independent holdout validation (n = 60, fresh seeds 200..259)
             using var csvHoldout = new StreamWriter(Path.Combine(outDir, "exp_a_holdout60.csv"), append: false);
-            csvHoldout.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses,Recoveries,DecisionMs");
+            csvHoldout.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses,Recoveries,DecisionMs,StrictShieldAborts,CertifiedContinuations,OutsideEnvelopeDecisions,ExecutedControllableDecisions");
             var holdoutPolicies = policies.Where(p => p.Name is "Static SMDP" or "Adversarial Worst-Q").ToArray();
             var holdoutConfigs = new List<(string Label, bool RunOnSlow, bool Passive, Func<IShield?> Factory)>
             {
@@ -274,7 +274,7 @@ public static class MaxPlusShieldBenchmark
         if (runHoldoutOnly)
         {
             using var csvHoldout = new StreamWriter(Path.Combine(outDir, "exp_a_holdout60_v3.csv"), append: false);
-            csvHoldout.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses,Recoveries,DecisionMs");
+            csvHoldout.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses,Recoveries,DecisionMs,StrictShieldAborts,CertifiedContinuations,OutsideEnvelopeDecisions,ExecutedControllableDecisions");
             var holdoutPolicies = policies.Where(p => p.Name is "Static SMDP" or "Adversarial Worst-Q").ToArray();
             var sidak17B10 = FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 10, 0.95, horizonOpsOverride: 10 * 17);
             var holdoutConfigs = new List<(string Label, bool RunOnSlow, bool Passive, Func<IShield?> Factory)>
