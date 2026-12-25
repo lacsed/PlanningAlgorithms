@@ -7,7 +7,8 @@
 
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
-    <UltraDesMaxPlusWorktree>/workspace/research/ultrades/topic4-maxplus-shield-wt</UltraDesMaxPlusWorktree>
+    <UltraDesMaxPlusWorktree Condition="Exists('/workspace/research/ultrades/review-topic4-fixes-wt/UltraDES.MaxPlus/UltraDES.MaxPlus.csproj')">/workspace/research/ultrades/review-topic4-fixes-wt</UltraDesMaxPlusWorktree>
+    <UltraDesMaxPlusWorktree Condition="'$(UltraDesMaxPlusWorktree)' == ''">/workspace/research/ultrades/topic4-maxplus-shield-wt</UltraDesMaxPlusWorktree>
     <HasUltraDesMaxPlus Condition="Exists('$(UltraDesMaxPlusWorktree)/UltraDES/UltraDES.csproj') And Exists('$(UltraDesMaxPlusWorktree)/UltraDES.MaxPlus/UltraDES.MaxPlus.csproj')">true</HasUltraDesMaxPlus>
     <DefineConstants Condition="'$(HasUltraDesMaxPlus)' == 'true'">$(DefineConstants);HAS_ULTRADES_MAXPLUS</DefineConstants>
   </PropertyGroup>

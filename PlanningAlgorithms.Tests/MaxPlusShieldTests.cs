@@ -175,10 +175,24 @@ public sealed class MaxPlusShieldTests
         // Stochastic b=4 with AllowExcessNonIncreasingRecovery prevents serialization collapse
         var dm = new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f);
         var (uSeq, uMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, 4, rank, dm, new Random(100));
+        // Under StrictAbort (zero bypass): never executes a denied action
+        var strictMetrics = new ShieldRunMetrics();
+        var (strictSeq, _) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+            fms, 4, rank, dm, new Random(100),
+            shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert0, 4, allowRecovery: true),
+            shieldMetrics: strictMetrics,
+            emptyMaskPolicy: ShieldEmptyMaskPolicy.StrictAbort);
+        Assert.Equal(0, strictMetrics.ForcedBypasses);
+        Assert.True(strictSeq.Completed || strictMetrics.StrictShieldAborts == 1);
+
+        // Under explicit FailOpenWithOverride: completes and logs every override as a shield violation
         var sMetrics = new ShieldRunMetrics();
         var sAdapter = FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert0, 4, allowRecovery: true);
-        var (sSeq, sMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, 4, rank, dm, new Random(100), shield: sAdapter, shieldMetrics: sMetrics);
+        var (sSeq, sMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+            fms, 4, rank, dm, new Random(100), shield: sAdapter, shieldMetrics: sMetrics,
+            emptyMaskPolicy: ShieldEmptyMaskPolicy.FailOpenWithOverride);
         Assert.True(uSeq.Completed && sSeq.Completed);
+        Assert.Equal(sMetrics.ForcedBypasses, sMetrics.ShieldOverrideViolations);
         Assert.InRange(sMk / uMk, 0.90, 1.10);
     }
 #endif

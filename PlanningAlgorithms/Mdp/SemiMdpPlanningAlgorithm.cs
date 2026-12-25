@@ -63,7 +63,8 @@ public static class SemiMdpTimedSequenceGeneration
         int maxSteps = 1_000_000,
         IShield? shield = null,
         ShieldRunMetrics? shieldMetrics = null,
-        bool passiveMonitorOnly = false)
+        bool passiveMonitorOnly = false,
+        ShieldEmptyMaskPolicy emptyMaskPolicy = ShieldEmptyMaskPolicy.StrictAbort)
     {
         ArgumentNullException.ThrowIfNull(problem);
         if (products <= 0) throw new ArgumentOutOfRangeException(nameof(products), "Products must be positive.");
@@ -166,7 +167,8 @@ public static class SemiMdpTimedSequenceGeneration
             maxSteps,
             shield,
             shieldMetrics,
-            passiveMonitorOnly);
+            passiveMonitorOnly,
+            emptyMaskPolicy);
 
         totalTimer.Stop();
         double avgWarmIter = replanHistory.Count > 0 ? replanHistory.Average(r => r.Iterations) : 0.0;

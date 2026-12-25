@@ -308,7 +308,8 @@ public static class AdaptiveTimedSequenceGeneration
         int maxSteps = 1_000_000,
         IShield? shield = null,
         ShieldRunMetrics? shieldMetrics = null,
-        bool passiveMonitorOnly = false)
+        bool passiveMonitorOnly = false,
+        ShieldEmptyMaskPolicy emptyMaskPolicy = ShieldEmptyMaskPolicy.StrictAbort)
     {
         ArgumentNullException.ThrowIfNull(problem);
         ArgumentNullException.ThrowIfNull(rank);
@@ -332,7 +333,8 @@ public static class AdaptiveTimedSequenceGeneration
             maxSteps,
             shield,
             shieldMetrics,
-            passiveMonitorOnly);
+            passiveMonitorOnly,
+            emptyMaskPolicy);
         return (seq, makespan);
     }
 
@@ -391,7 +393,8 @@ public static class AdaptiveTimedSequenceGeneration
         int maxSteps,
         IShield? shield = null,
         ShieldRunMetrics? shieldMetrics = null,
-        bool passiveMonitorOnly = false)
+        bool passiveMonitorOnly = false,
+        ShieldEmptyMaskPolicy emptyMaskPolicy = ShieldEmptyMaskPolicy.StrictAbort)
         where TState : class
     {
         var state = initial;
@@ -506,12 +509,20 @@ public static class AdaptiveTimedSequenceGeneration
                 if (chosen is not null && firstFeasibleControllable is not null && shield is not null && !passiveMonitorOnly && shieldMetrics is not null)
                     shieldMetrics.WaitFallbacks++;
             }
-            // Hard liveness guard: if no uncontrollable event is active, never allow the shield to deadlock.
+            // Explicit empty-mask contract: StrictAbort never executes a denied action; FailOpenWithOverride logs an explicit shield-override violation.
             if (chosen is null && firstFeasibleControllable is not null)
             {
+                if (shield is not null && !passiveMonitorOnly && emptyMaskPolicy == ShieldEmptyMaskPolicy.StrictAbort)
+                {
+                    if (shieldMetrics is not null) shieldMetrics.StrictShieldAborts++;
+                    break;
+                }
                 chosen = firstFeasibleControllable;
                 if (shield is not null && !passiveMonitorOnly && shieldMetrics is not null)
+                {
                     shieldMetrics.ForcedBypasses++;
+                    shieldMetrics.ShieldOverrideViolations++;
+                }
             }
             if (chosen is null) break;
 

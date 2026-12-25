@@ -83,6 +83,16 @@ public interface IShield
 }
 
 /// <summary>Per-episode telemetry collected when running a policy with an <see cref="IShield"/>.</summary>
+/// <summary>Explicit contract when the shield denies all feasible controllable actions and no uncontrollable task is active.</summary>
+public enum ShieldEmptyMaskPolicy
+{
+    /// <summary>Strict zero-bypass contract: abort the episode cleanly without executing any denied action.</summary>
+    StrictAbort = 0,
+
+    /// <summary>Explicit fail-open contract: execute the top-ranked controllable action and log a ForcedBypass + shield-override violation.</summary>
+    FailOpenWithOverride = 1
+}
+
 public sealed class ShieldRunMetrics
 {
     /// <summary>Number of controllable dispatch decision points evaluated.</summary>
@@ -105,6 +115,12 @@ public sealed class ShieldRunMetrics
 
     /// <summary>Number of decisions where all controllable proposals were denied with no active uncontrollable task, forcing a liveness bypass.</summary>
     public int ForcedBypasses { get; set; }
+
+    /// <summary>Number of episodes aborted under <see cref="ShieldEmptyMaskPolicy.StrictAbort"/> when the shield denied all feasible actions with no active uncontrollable task.</summary>
+    public int StrictShieldAborts { get; set; }
+
+    /// <summary>Explicit count of fail-open override violations (each ForcedBypass is counted as a violated shield decision).</summary>
+    public int ShieldOverrideViolations { get; set; }
 
     /// <summary>Number of realized checkpoints where the actual state exceeded the certified envelope.</summary>
     public int EnvelopeViolations { get; set; }

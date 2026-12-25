@@ -94,6 +94,7 @@ public sealed class UltraDesMaxPlusShieldAdapter : IShield
             Contour = realized,
             CompletedBatches = completedBatches ?? advanced.CompletedBatches,
             EventsInCurrentBatch = completedBatches.HasValue ? 0 : advanced.EventsInCurrentBatch,
+            ExecutedEventCount = advanced.ExecutedEventCount,
             CurrentTime = now,
             HasActiveUncontrollableTasks = state.HasActiveUncontrollableTasks
         };
