@@ -149,7 +149,7 @@ public sealed class MaxPlusShieldTests
 
         Assert.Equal(157.0, cert0.CertifiedPeriod, 6);
         Assert.Equal(172.7, cert10.CertifiedPeriod, 6);
-        Assert.True(cert0.EnvelopeOffset > 100.0); // transient startup offset ~= 113 s
+        Assert.True(cert0.EnvelopeOffset > 50.0); // 44-event aligned transient startup offset
         Assert.True(q95B4.HorizonOperations == 176);
 
         // Nominal b=2, 4, 10 must reproduce 429, 743, 1685 with 0% interventions and 0 violations
@@ -180,6 +180,59 @@ public sealed class MaxPlusShieldTests
         var (sSeq, sMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, 4, rank, dm, new Random(100), shield: sAdapter, shieldMetrics: sMetrics);
         Assert.True(uSeq.Completed && sSeq.Completed);
         Assert.InRange(sMk / uMk, 0.90, 1.10);
+    }
+#endif
+
+    [Fact]
+    public void ExactEmpiricalExpectedShortfallAndCsvEscapeAreAccurate()
+    {
+        // For n=30, alpha=0.95 => tailMass=1.5 => (1.0 * 30 + 0.5 * 29) / 1.5 = 29.6666667
+        var arr30 = Enumerable.Range(1, 30).Select(x => (double)x).ToArray();
+        Assert.Equal((30.0 + 0.5 * 29.0) / 1.5, MaxPlusShieldBenchmark.ComputeEmpiricalES(arr30, 0.95), 8);
+
+        // For n=500, alpha=0.95 => tailMass=25 exactly (no IEEE-754 ceil(25.00000000000002)=26 bug!)
+        var arr500 = Enumerable.Range(1, 500).Select(x => (double)x).ToArray();
+        double expected25 = Enumerable.Range(476, 25).Average();
+        Assert.Equal(expected25, MaxPlusShieldBenchmark.ComputeEmpiricalES(arr500, 0.95), 8);
+
+        // RFC-4180 CSV escaping
+        Assert.Equal("plain", MaxPlusShieldBenchmark.CsvEscape("plain"));
+        Assert.Equal("\"a, b\"", MaxPlusShieldBenchmark.CsvEscape("a, b"));
+        Assert.Equal("\"a\"\"b\"", MaxPlusShieldBenchmark.CsvEscape("a\"b"));
+    }
+
+#if HAS_ULTRADES_MAXPLUS
+    [Fact]
+    public void PassiveMonitorPreservesUnshieldedTrajectoryAndTracksZeroForcedBypasses()
+    {
+        var fms = new FlexibleManufacturingSystem();
+        var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
+        var coupled = FmsFormalShieldFactory.BuildCoupledFmsReference(fms, model);
+        var cert5 = FmsFormalShieldFactory.BuildCoupledNominalCertificate(coupled, 0.05);
+
+        // Verify 44-event batch alignment on calibration trajectory
+        Assert.Equal(4 * 44, coupled.NominalTrajectory.Count);
+        Assert.Equal((1, 0), (coupled.NominalTrajectory[43].CompletedBatches, coupled.NominalTrajectory[43].PrefixLength));
+        Assert.Equal((4, 0), (coupled.NominalTrajectory[^1].CompletedBatches, coupled.NominalTrajectory[^1].PrefixLength));
+
+        var table = fms.Transitions;
+        IReadOnlyList<(AbstractEvent, double)> Fifo(AbstractState s) =>
+            table[s].Keys.Where(e => e.IsControllable)
+                .OrderBy(e => int.TryParse(e.ToString(), out int n) ? n : int.MaxValue)
+                .Select((e, i) => (e, (double)(1000 - i))).ToArray();
+
+        var dm = new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f);
+        var (_, uMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, 4, Fifo, dm, new Random(101));
+        var pMet = new ShieldRunMetrics();
+        var (_, pMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+            fms, 4, Fifo, dm, new Random(101),
+            shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, cert5, 4),
+            shieldMetrics: pMet, passiveMonitorOnly: true);
+
+        Assert.Equal(uMk, pMk, 6);
+        Assert.Equal(0, pMet.Interventions);
+        Assert.Equal(0, pMet.ForcedBypasses);
+        Assert.True(pMet.Checkpoints > 0);
     }
 #endif
 }

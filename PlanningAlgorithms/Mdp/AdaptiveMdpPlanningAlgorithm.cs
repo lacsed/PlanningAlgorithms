@@ -307,7 +307,8 @@ public static class AdaptiveTimedSequenceGeneration
         Func<AbstractEvent, int, float>? dynamicDurationOverride = null,
         int maxSteps = 1_000_000,
         IShield? shield = null,
-        ShieldRunMetrics? shieldMetrics = null)
+        ShieldRunMetrics? shieldMetrics = null,
+        bool passiveMonitorOnly = false)
     {
         ArgumentNullException.ThrowIfNull(problem);
         ArgumentNullException.ThrowIfNull(rank);
@@ -330,7 +331,8 @@ public static class AdaptiveTimedSequenceGeneration
             dynamicDurationOverride,
             maxSteps,
             shield,
-            shieldMetrics);
+            shieldMetrics,
+            passiveMonitorOnly);
         return (seq, makespan);
     }
 
@@ -388,7 +390,8 @@ public static class AdaptiveTimedSequenceGeneration
         Func<AbstractEvent, int, float>? dynamicDurationOverride,
         int maxSteps,
         IShield? shield = null,
-        ShieldRunMetrics? shieldMetrics = null)
+        ShieldRunMetrics? shieldMetrics = null,
+        bool passiveMonitorOnly = false)
         where TState : class
     {
         var state = initial;
@@ -458,7 +461,7 @@ public static class AdaptiveTimedSequenceGeneration
                 if (!timed.Contains(e) || !remaining.CanFire(e)) continue;
 
                 firstFeasibleControllable ??= e;
-                if (shield is null || shieldState is null)
+                if (shield is null || shieldState is null || passiveMonitorOnly)
                 {
                     chosen = e;
                     break;
@@ -496,10 +499,20 @@ public static class AdaptiveTimedSequenceGeneration
                 }
             }
 
-            chosen ??= enabled.Keys.Where(e => !e.IsControllable && timed.Contains(e))
-                .OrderBy(e => scheduler[e]).ThenBy(e => e.ToString(), StringComparer.Ordinal).FirstOrDefault();
+            if (chosen is null)
+            {
+                chosen = enabled.Keys.Where(e => !e.IsControllable && timed.Contains(e))
+                    .OrderBy(e => scheduler[e]).ThenBy(e => e.ToString(), StringComparer.Ordinal).FirstOrDefault();
+                if (chosen is not null && firstFeasibleControllable is not null && shield is not null && !passiveMonitorOnly && shieldMetrics is not null)
+                    shieldMetrics.WaitFallbacks++;
+            }
             // Hard liveness guard: if no uncontrollable event is active, never allow the shield to deadlock.
-            chosen ??= firstFeasibleControllable;
+            if (chosen is null && firstFeasibleControllable is not null)
+            {
+                chosen = firstFeasibleControllable;
+                if (shield is not null && !passiveMonitorOnly && shieldMetrics is not null)
+                    shieldMetrics.ForcedBypasses++;
+            }
             if (chosen is null) break;
 
             // Capture enabled uncontrollable events before advancing, for competing-risks observation.

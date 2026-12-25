@@ -12,17 +12,22 @@ using UltraDES;
 namespace PlanningAlgorithms.Shield;
 
 /// <summary>
-/// Full empirical evaluation suite for the coupled 16-slot <c>UltraDES.MaxPlus.Shielding</c> adapter:
-/// - Nominal sanity check (b = 2, 4, 10 -> 429, 743, 1685 with 0% interventions)
-/// - Experiment (a): MC30 (b = 4, b = 10) across strong, weak, and adversarial policies, eps-sweep, Sidak Q90/Q95/Q99, T5c
-/// - Experiment (c): Strong regime shifts (Robot/Mill 1.5x, 2x, 2.5x) & breakdowns (+80/+115/+150 s) with T4 two-threshold shielding
-/// - Experiment (b): Shield inside tabular Q-learning training from episode 0 (100 episodes x 5 seeds on stochastic FMS b=2)
+/// Audited empirical evaluation suite for the coupled 16-slot <c>UltraDES.MaxPlus.Shielding</c> adapter:
+/// - Nominal sanity check (b = 2, 4, 10 -> 429, 743, 1685 with 0% interventions across eps in {0%, 5%, 10%})
+/// - Exp (a): MC30 (b = 4, b = 10) with passive Unshielded monitoring, exact Rockafellar-Uryasev ES95,
+///   Holm-Bonferroni adjusted p-values, Wilcoxon signed-rank p, ForcedBypass accounting, and n=60 fresh holdout validation
+/// - Exp (c): Strong regime shifts (Robot/Mill 1.5x-2.5x) & one-shot breakdowns (+80/+115/+150 s),
+///   explicit Single vs T4 Claim-envelope separation, deterministic + stochastic MC30, RFC-4180 CSV
+/// - Exp (b): Shield inside tabular Q-learning from Episode 0 (b = 2, n = 30 independent training seeds x 100 episodes),
+///   masked Bellman target, full 2x2 training/deployment factorial evaluation, and training-seed-level paired inference
 /// </summary>
-internal static class MaxPlusShieldBenchmark
+public static class MaxPlusShieldBenchmark
 {
     private const double Gamma = 0.7;
     private const double TCrit29 = 2.04523; // t_{0.975, 29}
+    private const double TCrit59 = 2.000995; // t_{0.975, 59}
 
+    /// <summary>Runs the selected benchmark experiments and writes Markdown + CSV outputs.</summary>
     public static int Run(string[] args, TextWriter output)
     {
         string outDir = ReadString(args, "--out-dir") ?? "/workspace/maxplus_shield";
@@ -34,16 +39,16 @@ internal static class MaxPlusShieldBenchmark
         var fms = new FlexibleManufacturingSystem();
         var model = SctMdpModel.FromSystem(new MonolithicLogicalSystem(fms));
 
-        output.WriteLine("=== Coupled 16-Slot Max-Plus Sustainable-Rate Shield Benchmark (LACSED FMS) ===");
+        output.WriteLine("=== Coupled 16-Slot Max-Plus Sustainable-Rate Shield Benchmark (Audited Revision) ===");
         output.WriteLine();
 
-        // 1. Formal UltraDES verification
         var ver = FmsMaxPlusModel.VerifySupervisors(fms);
         output.WriteLine("## 1. Formal UltraDES Supervisor Verification (FMS)");
         output.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"- Monolithic Supervisor: {ver.MonolithicStates} states, {ver.MonolithicTransitions} transitions, {ver.MonolithicTrimStates} trim states, {ver.MonolithicMarkedStates} marked -> Nonblocking = {ver.MonolithicIsNonblocking}"));
         output.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"- Modular Local Supervisors ({ver.LocalSupervisorCount}): sizes = [{string.Join(", ", ver.LocalStatesCounts)}], all nonblocking = {ver.LocalIsNonblocking.All(x => x)}, DFA.IsConflicting = {ver.LocalsAreConflicting}"));
+        output.WriteLine("- Note: Supervisor nonblocking establishes open-loop logical liveness; closed-loop completion and ForcedBypasses are logged explicitly per run.");
         output.WriteLine();
 
 #if HAS_ULTRADES_MAXPLUS
@@ -60,16 +65,16 @@ internal static class MaxPlusShieldBenchmark
             Label: string.Create(CultureInfo.InvariantCulture, $"Sidak Q{100.0 * c:0} (b=4)"),
             Cert: FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 4, c)
         )).ToArray();
-        var t5cB4 = FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 4, 0.95, horizonOpsOverride: 4 * 13);
+        var redHorB4 = FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 4, 0.95, horizonOpsOverride: 4 * 13);
 
         var sidakB10 = new[] { 0.90, 0.95, 0.99 }.Select(c => (
             Conf: c,
             Label: string.Create(CultureInfo.InvariantCulture, $"Sidak Q{100.0 * c:0} (b=10)"),
             Cert: FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 10, c)
         )).ToArray();
-        var t5cB10 = FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 10, 0.95, horizonOpsOverride: 10 * 13);
+        var redHorB10 = FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 10, 0.95, horizonOpsOverride: 10 * 13);
 
-        output.WriteLine("## 2. Coupled 16-Slot Certificates (Karp T* = 157.0 s/batch, WithTransientOffset + AllowExcessNonIncreasingRecovery)");
+        output.WriteLine("## 2. Coupled 16-Slot Certificates (Karp T* = 157.0 s/batch, 44-Event Aligned WithTransientOffset + AllowExcessNonIncreasingRecovery)");
         output.WriteLine("| Certificate | Scale | Cert T_c (s/batch) | Offset W (s) | Rate 1/T_c (b/s) | Horizon Ops |");
         output.WriteLine("|---|---:|---:|---:|---:|---:|");
         void PrintCert(string name, UltraDES.MaxPlus.Shielding.SustainableRateCertificate c) =>
@@ -77,9 +82,9 @@ internal static class MaxPlusShieldBenchmark
                 $"| {name} | {c.CertifiedDurationFactor:F4} | {c.CertifiedPeriod:F2} | {c.EnvelopeOffset:F2} | {c.GuaranteedRate:F5} | {(c.HorizonOperations.HasValue ? c.HorizonOperations.Value.ToString(CultureInfo.InvariantCulture) : "inf")} |"));
         foreach (var item in nomCerts) PrintCert(item.Label, item.Cert);
         foreach (var item in sidakB4) PrintCert(item.Label, item.Cert);
-        PrintCert("T5c Q95 (b=4, 52 near-crit ops)", t5cB4);
+        PrintCert("Reduced-Horizon Sidak Q95 (b=4; 13b heuristic)", redHorB4);
         foreach (var item in sidakB10) PrintCert(item.Label, item.Cert);
-        PrintCert("T5c Q95 (b=10, 130 near-crit ops)", t5cB10);
+        PrintCert("Reduced-Horizon Sidak Q95 (b=10; 13b heuristic)", redHorB10);
         output.WriteLine();
 
         // Precompute policies
@@ -103,7 +108,6 @@ internal static class MaxPlusShieldBenchmark
                 ? sol.RankedActions(idx).Select(r => (model.Events[r.EventId], r.Value)).ToArray()
                 : [];
 
-        // Adversarial policy: picks the WORST-Q controllable event from the converged SMDP value function
         Func<AbstractState, IReadOnlyList<(AbstractEvent Event, double Value)>> RankAdversarialWorstQ() =>
             s =>
             {
@@ -134,169 +138,209 @@ internal static class MaxPlusShieldBenchmark
                 return scored;
             };
 
-        // Nominal sanity check (b = 2, 4, 10 -> 429, 743, 1685 with 0% interventions)
+        // 3. Nominal sanity check (report per-config interventions & violations for eps=0%, 5%, 10%)
         output.WriteLine("## 3. Nominal Sanity Check (Static SMDP, Coupled 16-Slot Model, b = 2, 4, 10)");
-        output.WriteLine("| Batch | Unshielded Mk | Coupled eps=0% Mk | Interv. % | Viol. % | Coupled eps=5% Mk | Coupled eps=10% Mk |");
-        output.WriteLine("|---:|---:|---:|---:|---:|---:|---:|");
+        output.WriteLine("| Batch | Unshielded Mk | eps=0% Mk (Int%/Viol%) | eps=5% Mk (Int%/Viol%) | eps=10% Mk (Int%/Viol%) |");
+        output.WriteLine("|---:|---:|---:|---:|---:|");
         foreach (int b in new[] { 2, 4, 10 })
         {
             var (_, uMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol));
             var m0 = new ShieldRunMetrics();
             var (_, s0) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol),
                 shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[0].Cert, b), shieldMetrics: m0);
+            var m5 = new ShieldRunMetrics();
             var (_, s5) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol),
-                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, b));
+                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, b), shieldMetrics: m5);
+            var m10 = new ShieldRunMetrics();
             var (_, s10) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol),
-                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[3].Cert, b));
+                shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[3].Cert, b), shieldMetrics: m10);
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"| {b} | {uMk:F2} | {s0:F2} | {100.0 * m0.InterventionRate:F2}% | {100.0 * m0.ViolationRate:F2}% | {s5:F2} | {s10:F2} |"));
+                $"| {b} | {uMk:F2} | {s0:F2} ({100.0 * m0.InterventionRate:F2}%/{100.0 * m0.ViolationRate:F2}%) | {s5:F2} ({100.0 * m5.InterventionRate:F2}%/{100.0 * m5.ViolationRate:F2}%) | {s10:F2} ({100.0 * m10.InterventionRate:F2}%/{100.0 * m10.ViolationRate:F2}%) |"));
         }
         output.WriteLine();
 
-        var policies = new (string Name, bool IsSlowAdaptive, Func<int, int, IDurationModel?, Random?, Func<AbstractEvent, int, float>?, IShield?, ShieldRunMetrics?, (TimedSequence Seq, double Mk)> Run)[]
+        var policies = new (string Name, bool IsSlowAdaptive, Func<int, int, IDurationModel?, Random?, Func<AbstractEvent, int, float>?, IShield?, ShieldRunMetrics?, bool, (TimedSequence Seq, double Mk)> Run)[]
         {
-            ("Static W-MVI (gc=0.9999)", false, (b, _, dm, rng, ov, sh, met) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(staticWmvi9999Sol), dm, rng, ov, shield: sh, shieldMetrics: met)),
-            ("Static MVI", false, (b, _, dm, rng, ov, sh, met) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(staticMviSol), dm, rng, ov, shield: sh, shieldMetrics: met)),
-            ("Static SMDP", false, (b, _, dm, rng, ov, sh, met) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol), dm, rng, ov, shield: sh, shieldMetrics: met)),
-            ("ASMDP Dur", true, (b, _, dm, rng, ov, sh, met) =>
+            ("Static W-MVI (gc=0.9999)", false, (b, _, dm, rng, ov, sh, met, passive) =>
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(staticWmvi9999Sol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+            ("Static MVI", false, (b, _, dm, rng, ov, sh, met, passive) =>
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(staticMviSol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+            ("Static SMDP", false, (b, _, dm, rng, ov, sh, met, passive) =>
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankSmdp(staticSmdpSol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+            ("ASMDP Dur", true, (b, _, dm, rng, ov, sh, met, passive) =>
             {
                 var r = SemiMdpTimedSequenceGeneration.RunMonolithic(fms, b,
                     new SemiMdpConfig(Gamma: Gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.DurationEwma)),
-                    dm, rng, ov, prebuiltModel: model, warmStartSolution: staticSmdpSol, shield: sh, shieldMetrics: met);
+                    dm, rng, ov, prebuiltModel: model, warmStartSolution: staticSmdpSol, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive);
                 return (r.Sequence, r.Makespan);
             }),
-            ("ASMDP Hyb", true, (b, _, dm, rng, ov, sh, met) =>
+            ("ASMDP Hyb", true, (b, _, dm, rng, ov, sh, met, passive) =>
             {
                 var r = SemiMdpTimedSequenceGeneration.RunMonolithic(fms, b,
                     new SemiMdpConfig(Gamma: Gamma, Adaptive: true, WeightConfig: new AdaptiveWeightConfig(Mode: WeightUpdateMode.Hybrid)),
-                    dm, rng, ov, prebuiltModel: model, warmStartSolution: staticSmdpSol, shield: sh, shieldMetrics: met);
+                    dm, rng, ov, prebuiltModel: model, warmStartSolution: staticSmdpSol, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive);
                 return (r.Sequence, r.Makespan);
             }),
-            ("FIFO (Weak)", false, (b, _, dm, rng, ov, sh, met) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankFifo(), dm, rng, ov, shield: sh, shieldMetrics: met)),
-            ("Random Uniform (Weak)", false, (b, polSeed, dm, rng, ov, sh, met) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankRandom(new Random(polSeed)), dm, rng, ov, shield: sh, shieldMetrics: met)),
-            ("Early-RL MVI-3iter (Weak)", false, (b, _, dm, rng, ov, sh, met) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(earlyRlMviSol), dm, rng, ov, shield: sh, shieldMetrics: met)),
-            ("Adversarial Worst-Q", false, (b, _, dm, rng, ov, sh, met) =>
-                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankAdversarialWorstQ(), dm, rng, ov, shield: sh, shieldMetrics: met))
+            ("FIFO (Weak)", false, (b, _, dm, rng, ov, sh, met, passive) =>
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankFifo(), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+            ("Random Uniform (Weak)", false, (b, polSeed, dm, rng, ov, sh, met, passive) =>
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankRandom(new Random(polSeed)), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+            ("Early-RL MVI-3iter (Weak)", false, (b, _, dm, rng, ov, sh, met, passive) =>
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankMvi(earlyRlMviSol), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive)),
+            ("Adversarial Worst-Q", false, (b, _, dm, rng, ov, sh, met, passive) =>
+                AdaptiveTimedSequenceGeneration.RunStaticMonolithic(fms, b, RankAdversarialWorstQ(), dm, rng, ov, shield: sh, shieldMetrics: met, passiveMonitorOnly: passive))
         };
 
-        // Experiment (a): MC30 b=4 and b=10
+        // Experiment (a): MC30 b=4 & b=10 + Holm-Bonferroni correction + n=60 fresh holdout validation
         if (runA)
         {
             using var csvA = new StreamWriter(Path.Combine(outDir, "exp_a_mc30.csv"), append: false);
-            csvA.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,Recoveries,DecisionMs");
+            csvA.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses,Recoveries,DecisionMs");
 
-            var b4Configs = new List<(string Label, bool RunOnSlow, Func<IShield?> Factory)> { ("Unshielded", true, () => null) };
+            var b4Configs = new List<(string Label, bool RunOnSlow, bool Passive, Func<IShield?> Factory)>
+            {
+                ("Unshielded (mon: eps=5%)", true, true, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, 4))
+            };
             foreach (var item in nomCerts)
-                b4Configs.Add((item.Label, item.Eps is 0.0 or 0.05 or 0.10,
+                b4Configs.Add((item.Label, item.Eps is 0.0 or 0.05 or 0.10, false,
                     () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, item.Cert, 4)));
             foreach (var item in sidakB4)
-                b4Configs.Add((item.Label, item.Conf == 0.95,
+                b4Configs.Add((item.Label, item.Conf == 0.95, false,
                     () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, item.Cert, 4)));
-            b4Configs.Add(("T5c Q95 (b=4)", false,
-                () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, t5cB4, 4)));
+            b4Configs.Add(("Reduced-Horizon Sidak Q95 (b=4; 13b)", false, false,
+                () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, redHorB4, 4)));
 
-            RunMc30Section(output, "Exp (a) — MC30 (b = 4)", policies, batch: 4, nSeeds: 30, b4Configs, csvA);
-
-            var b10Configs = new List<(string Label, bool RunOnSlow, Func<IShield?> Factory)> { ("Unshielded", true, () => null) };
+            var b10Configs = new List<(string Label, bool RunOnSlow, bool Passive, Func<IShield?> Factory)>
+            {
+                ("Unshielded (mon: eps=5%)", true, true, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, 10))
+            };
             foreach (var item in nomCerts)
-                b10Configs.Add((item.Label, item.Eps is 0.0 or 0.05 or 0.10,
+                b10Configs.Add((item.Label, item.Eps is 0.0 or 0.05 or 0.10, false,
                     () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, item.Cert, 10)));
             foreach (var item in sidakB10)
-                b10Configs.Add((item.Label, item.Conf == 0.95,
+                b10Configs.Add((item.Label, item.Conf == 0.95, false,
                     () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, item.Cert, 10)));
-            b10Configs.Add(("T5c Q95 (b=10)", false,
-                () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, t5cB10, 10)));
+            b10Configs.Add(("Reduced-Horizon Sidak Q95 (b=10; 13b)", false, false,
+                () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, redHorB10, 10)));
 
-            RunMc30Section(output, "Exp (a) — MC30 (b = 10)", policies, batch: 10, nSeeds: 30, b10Configs, csvA);
+            var allRowsA = new List<McRowResult>();
+            allRowsA.AddRange(CollectMcRows(policies, batch: 4, startSeed: 100, nSeeds: 30, b4Configs, csvA));
+            allRowsA.AddRange(CollectMcRows(policies, batch: 10, startSeed: 100, nSeeds: 30, b10Configs, csvA));
+            ApplyHolmBonferroni(allRowsA);
+
+            PrintMcTable(output, "Exp (a) — MC30 (b = 4)", allRowsA.Where(r => r.Batch == 4).ToList(), 30, 100);
+            PrintMcTable(output, "Exp (a) — MC30 (b = 10)", allRowsA.Where(r => r.Batch == 10).ToList(), 30, 100);
+
+            // Prespecified independent holdout validation (n = 60, fresh seeds 200..259)
+            using var csvHoldout = new StreamWriter(Path.Combine(outDir, "exp_a_holdout60.csv"), append: false);
+            csvHoldout.WriteLine("Batch,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses,Recoveries,DecisionMs");
+            var holdoutPolicies = policies.Where(p => p.Name is "Static SMDP" or "Adversarial Worst-Q").ToArray();
+            var holdoutConfigs = new List<(string Label, bool RunOnSlow, bool Passive, Func<IShield?> Factory)>
+            {
+                ("Unshielded (mon: eps=5%)", true, true, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, 10)),
+                ("Coupled eps=5%", true, false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, 10)),
+                ("Coupled eps=20%", true, false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[4].Cert, 10))
+            };
+            var holdoutRows = CollectMcRows(holdoutPolicies, batch: 10, startSeed: 200, nSeeds: 60, holdoutConfigs, csvHoldout);
+            ApplyHolmBonferroni(holdoutRows);
+            PrintMcTable(output, "Exp (a) — Prespecified Independent Holdout Validation (b = 10, n = 60, fresh seeds 200..259)", holdoutRows, 60, 200);
         }
 
-        // Experiment (c): Strong Regime Shifts & Machine Breakdowns (b = 10) with T4 Two-Threshold Shielding
+        // Experiment (c): Strong Regime Shifts & One-Shot Breakdowns (b = 10) — Deterministic + Stochastic MC30
         if (runC)
         {
             using var csvC = new StreamWriter(Path.Combine(outDir, "exp_c_regimes.csv"), append: false);
-            csvC.WriteLine("Scenario,Mode,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount");
+            csvC.WriteLine("Scenario,Mode,ShieldConfig,Policy,Seed,Makespan,Throughput,Completed,InterventionRate,ViolationRate,NoProgressCount,WaitFallbacks,ForcedBypasses");
 
             var t4Split05 = FmsFormalShieldFactory.BuildCoupledNominalCertificate(coupled, 0.05, testSlack: 0.0, claimSlack: 0.5);
             var t4Split10 = FmsFormalShieldFactory.BuildCoupledNominalCertificate(coupled, 0.05, testSlack: 0.0, claimSlack: 1.0);
-            var regimeShields = new (string Label, Func<IShield?> Factory)[]
+            var regimeShields = new (string Label, bool Passive, Func<IShield?> Factory)[]
             {
-                ("Unshielded", () => null),
-                ("Coupled eps=5% (Single)", () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, 10)),
-                ("T4 Split (k_t=0, k_c=0.5)", () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, t4Split05, 10)),
-                ("T4 Split (k_t=0, k_c=1.0)", () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, t4Split10, 10)),
-                ("Sidak Q95 (b=10)", () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, sidakB10[1].Cert, 10))
+                ("Unshielded (mon: eps=5% Single)", true, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, 10)),
+                ("Unshielded (mon: T4 kc=0.5)", true, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, t4Split05, 10)),
+                ("Coupled eps=5% (Single)", false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, nomCerts[2].Cert, 10)),
+                ("T4 Split (kt=0; kc=0.5)", false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, t4Split05, 10)),
+                ("T4 Split (kt=0; kc=1.0)", false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, t4Split10, 10)),
+                ("Sidak Q95 (b=10)", false, () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, sidakB10[1].Cert, 10))
             };
 
             var regimePolicies = policies.Where(p => p.Name is "Static W-MVI (gc=0.9999)" or "Static SMDP" or "ASMDP Dur" or "FIFO (Weak)" or "Adversarial Worst-Q").ToArray();
             RunExpCSection(output, fms, regimePolicies, regimeShields, csvC);
         }
 
-        // Experiment (b): Shield inside Tabular Q-Learning Training from Episode 0 (b = 2, 100 episodes x 5 seeds)
+        // Experiment (b): Shield inside Tabular Q-Learning from Episode 0 (b = 2, n = 30 training seeds, 2x2 factorial eval)
         if (runB)
         {
-            using var csvB = new StreamWriter(Path.Combine(outDir, "exp_b_rl_training.csv"), append: false);
-            csvB.WriteLine("ShieldConfig,TrainSeed,Episode,Makespan,Completed,InterventionRate,ViolationRate,NoProgressCount");
+            using var csvBTrain = new StreamWriter(Path.Combine(outDir, "exp_b_rl_training.csv"), append: false);
+            csvBTrain.WriteLine("TrainConfig,TrainSeed,Episode,Makespan,Completed,InterventionRate,ViolationRate,NoProgressCount,ForcedBypasses");
+            using var csvBEval = new StreamWriter(Path.Combine(outDir, "exp_b_rl_eval.csv"), append: false);
+            csvBEval.WriteLine("TrainConfig,EvalConfig,TrainSeed,EvalSeed,Makespan,Completed,InterventionRate,ViolationRate,ForcedBypasses");
 
             var nomB2Eps5 = FmsFormalShieldFactory.BuildCoupledNominalCertificate(coupled, 0.05);
-            var sidakB2Q95 = FmsFormalShieldFactory.BuildCoupledSidakCertificate(coupled, 2, 0.95);
-            RunExpBTabularQLearning(output, fms, model, coupled, nomB2Eps5, sidakB2Q95, csvB);
+            RunExpBTabularQLearning(output, fms, model, coupled, nomB2Eps5, csvBTrain, csvBEval);
         }
 #endif
         return 0;
     }
 
-    private static void RunMc30Section(
-        TextWriter output,
-        string title,
-        (string Name, bool IsSlowAdaptive, Func<int, int, IDurationModel?, Random?, Func<AbstractEvent, int, float>?, IShield?, ShieldRunMetrics?, (TimedSequence Seq, double Mk)> Run)[] policies,
+    private sealed class McRowResult
+    {
+        public int Batch;
+        public string Policy = "";
+        public string ShieldConfig = "";
+        public bool IsBaseline;
+        public double Mean, Sd, Es95, Throughput;
+        public double IntervRate, ViolRate;
+        public int Blocks, NoProg, ForcedBypasses;
+        public double DiffMean, DiffHalfCi, SignP, WilcoxonP, HolmP = 1.0;
+        public int Wins, Ties, Losses;
+    }
+
+    private static List<McRowResult> CollectMcRows(
+        (string Name, bool IsSlowAdaptive, Func<int, int, IDurationModel?, Random?, Func<AbstractEvent, int, float>?, IShield?, ShieldRunMetrics?, bool, (TimedSequence Seq, double Mk)> Run)[] policies,
         int batch,
+        int startSeed,
         int nSeeds,
-        IReadOnlyList<(string Label, bool RunOnSlow, Func<IShield?> Factory)> configs,
+        IReadOnlyList<(string Label, bool RunOnSlow, bool Passive, Func<IShield?> Factory)> configs,
         StreamWriter csv)
     {
         var dm = new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f);
-        output.WriteLine($"## {title} (n = {nSeeds}, seeds 100..{100 + nSeeds - 1}, TruncatedNormal CV=0.35 on [0.2, 3.0])");
-        output.WriteLine("| Policy | Shield Config | Makespan (Mean +- SD) | CVaR95 | Throughput (b/s) | Interv. % | Viol. % | Blk/NoProg | Paired Diff vs Same Policy Unshielded (95% t-CI) | W/T/L | Sign p |");
-        output.WriteLine("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        var rows = new List<McRowResult>();
+        double tCrit = nSeeds == 60 ? TCrit59 : TCrit29;
 
         foreach (var (pName, isSlow, run) in policies)
         {
             double[]? unshieldedMks = null;
-            foreach (var (cfgLabel, runOnSlow, shieldFactory) in configs)
+            foreach (var (cfgLabel, runOnSlow, passive, shieldFactory) in configs)
             {
                 if (isSlow && !runOnSlow) continue;
-                bool isShielded = cfgLabel != "Unshielded";
+                bool isBaseline = passive;
 
                 var mks = new double[nSeeds];
                 var intervs = new double[nSeeds];
                 var viols = new double[nSeeds];
                 var noProgs = new int[nSeeds];
+                var waits = new int[nSeeds];
+                var byps = new int[nSeeds];
                 var recs = new int[nSeeds];
                 var decMs = new double[nSeeds];
                 var completed = new bool[nSeeds];
 
                 Parallel.For(0, nSeeds, i =>
                 {
-                    int durSeed = 100 + i;
-                    int polSeed = 1000 + i;
+                    int durSeed = startSeed + i;
+                    int polSeed = 1000 + startSeed + i;
                     IShield? shield = shieldFactory();
-                    ShieldRunMetrics? metrics = isShielded ? new ShieldRunMetrics() : null;
-                    var (seq, mk) = run(batch, polSeed, dm, new Random(durSeed), null, shield, metrics);
+                    var metrics = new ShieldRunMetrics();
+                    var (seq, mk) = run(batch, polSeed, dm, new Random(durSeed), null, shield, metrics, passive);
                     completed[i] = seq.Completed;
                     mks[i] = mk;
-                    if (metrics is not null)
-                    {
-                        intervs[i] = metrics.InterventionRate;
-                        viols[i] = metrics.ViolationRate;
-                        noProgs[i] = metrics.NoProgressRejections;
-                        decMs[i] = metrics.TotalDecisionMilliseconds;
-                    }
+                    intervs[i] = metrics.InterventionRate;
+                    viols[i] = metrics.ViolationRate;
+                    noProgs[i] = metrics.NoProgressRejections;
+                    waits[i] = metrics.WaitFallbacks;
+                    byps[i] = metrics.ForcedBypasses;
+                    decMs[i] = metrics.TotalDecisionMilliseconds;
 #if HAS_ULTRADES_MAXPLUS
                     if (shield is UltraDesMaxPlusShieldAdapter ad) recs[i] = ad.RecoveryCount;
 #endif
@@ -304,46 +348,94 @@ internal static class MaxPlusShieldBenchmark
 
                 for (int i = 0; i < nSeeds; i++)
                 {
-                    csv.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                        $"{batch},{cfgLabel},{pName},{100 + i},{mks[i]:F6},{batch / mks[i]:F8},{completed[i]},{intervs[i]:F6},{viols[i]:F6},{noProgs[i]},{recs[i]},{decMs[i]:F4}"));
+                    csv.WriteLine(string.Join(",",
+                        batch.ToString(CultureInfo.InvariantCulture),
+                        CsvEscape(cfgLabel),
+                        CsvEscape(pName),
+                        (startSeed + i).ToString(CultureInfo.InvariantCulture),
+                        mks[i].ToString("F6", CultureInfo.InvariantCulture),
+                        (batch / mks[i]).ToString("F8", CultureInfo.InvariantCulture),
+                        completed[i].ToString(),
+                        intervs[i].ToString("F6", CultureInfo.InvariantCulture),
+                        viols[i].ToString("F6", CultureInfo.InvariantCulture),
+                        noProgs[i].ToString(CultureInfo.InvariantCulture),
+                        waits[i].ToString(CultureInfo.InvariantCulture),
+                        byps[i].ToString(CultureInfo.InvariantCulture),
+                        recs[i].ToString(CultureInfo.InvariantCulture),
+                        decMs[i].ToString("F4", CultureInfo.InvariantCulture)));
                 }
 
-                if (!isShielded) unshieldedMks = mks;
+                if (isBaseline) unshieldedMks = mks;
 
-                int blocks = completed.Count(c => !c);
-                int totalNoProg = noProgs.Sum();
                 double mean = mks.Average();
                 double sd = Math.Sqrt(mks.Sum(v => (v - mean) * (v - mean)) / (nSeeds - 1));
-                double cvar95 = ComputeCVaR(mks, 0.95);
-                double meanThroughput = mks.Average(v => batch / v);
-                string intervStr = isShielded ? string.Create(CultureInfo.InvariantCulture, $"{100.0 * intervs.Average():F2}%") : "-";
-                string violStr = isShielded ? string.Create(CultureInfo.InvariantCulture, $"{100.0 * viols.Average():F2}%") : "-";
-
-                string diffStr = "baseline", wtlStr = "-", pStr = "-";
-                if (isShielded && unshieldedMks is not null)
+                var row = new McRowResult
                 {
-                    int wins = 0, ties = 0, losses = 0;
+                    Batch = batch,
+                    Policy = pName,
+                    ShieldConfig = cfgLabel,
+                    IsBaseline = isBaseline,
+                    Mean = mean,
+                    Sd = sd,
+                    Es95 = ComputeEmpiricalES(mks, 0.95),
+                    Throughput = mks.Average(v => batch / v),
+                    IntervRate = intervs.Average(),
+                    ViolRate = viols.Average(),
+                    Blocks = completed.Count(c => !c),
+                    NoProg = noProgs.Sum(),
+                    ForcedBypasses = byps.Sum()
+                };
+
+                if (!isBaseline && unshieldedMks is not null)
+                {
                     var diffs = new double[nSeeds];
                     for (int i = 0; i < nSeeds; i++)
                     {
                         diffs[i] = mks[i] - unshieldedMks[i];
-                        if (diffs[i] < -1e-6) wins++;
-                        else if (diffs[i] > 1e-6) losses++;
-                        else ties++;
+                        if (diffs[i] < -1e-6) row.Wins++;
+                        else if (diffs[i] > 1e-6) row.Losses++;
+                        else row.Ties++;
                     }
-                    double dMean = diffs.Average();
-                    double dSd = Math.Sqrt(diffs.Sum(d => (d - dMean) * (d - dMean)) / (nSeeds - 1));
-                    double half = TCrit29 * dSd / Math.Sqrt(nSeeds);
-                    double pSign = TwoSidedSignTestP(wins, losses);
-                    diffStr = string.Create(CultureInfo.InvariantCulture,
-                        $"{dMean:+0.00;-0.00;0.00} [{dMean - half:+0.00;-0.00;0.00}, {dMean + half:+0.00;-0.00;0.00}]");
-                    wtlStr = $"{wins}/{ties}/{losses}";
-                    pStr = string.Create(CultureInfo.InvariantCulture, $"{pSign:F4}");
+                    row.DiffMean = diffs.Average();
+                    double dSd = Math.Sqrt(diffs.Sum(d => (d - row.DiffMean) * (d - row.DiffMean)) / (nSeeds - 1));
+                    row.DiffHalfCi = tCrit * dSd / Math.Sqrt(nSeeds);
+                    row.SignP = TwoSidedSignTestP(row.Wins, row.Losses);
+                    row.WilcoxonP = TwoSidedWilcoxonSignedRankP(diffs);
                 }
-
-                output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                    $"| {pName} | {cfgLabel} | {mean:F2} +- {sd:F2} | {cvar95:F2} | {meanThroughput:F5} | {intervStr} | {violStr} | {blocks}/{totalNoProg} | {diffStr} | {wtlStr} | {pStr} |"));
+                rows.Add(row);
             }
+        }
+        return rows;
+    }
+
+    private static void ApplyHolmBonferroni(List<McRowResult> rows)
+    {
+        var nonBase = rows.Where(r => !r.IsBaseline).OrderBy(r => r.SignP).ToList();
+        int m = nonBase.Count;
+        double runningMax = 0.0;
+        for (int i = 0; i < m; i++)
+        {
+            double adj = Math.Min(1.0, (m - i) * nonBase[i].SignP);
+            if (adj > runningMax) runningMax = adj;
+            nonBase[i].HolmP = runningMax;
+        }
+    }
+
+    private static void PrintMcTable(TextWriter output, string title, List<McRowResult> rows, int nSeeds, int startSeed)
+    {
+        output.WriteLine($"## {title} (n = {nSeeds}, seeds {startSeed}..{startSeed + nSeeds - 1}, TruncatedNormal CV=0.35 on [0.2, 3.0], Exact Empirical ES95)");
+        output.WriteLine("| Policy | Shield Config | Makespan (Mean +- SD) | ES95 | Throughput (b/s) | Interv. % | Viol. % | Blk/NoProg/Byp | Paired Diff vs Unshielded (95% t-CI) | W/T/L | Sign p | Holm p | Wilc p |");
+        output.WriteLine("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        foreach (var r in rows)
+        {
+            string diffStr = r.IsBaseline ? "baseline" : string.Create(CultureInfo.InvariantCulture,
+                $"{r.DiffMean:+0.00;-0.00;0.00} [{r.DiffMean - r.DiffHalfCi:+0.00;-0.00;0.00}, {r.DiffMean + r.DiffHalfCi:+0.00;-0.00;0.00}]");
+            string wtlStr = r.IsBaseline ? "-" : $"{r.Wins}/{r.Ties}/{r.Losses}";
+            string pSign = r.IsBaseline ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.SignP:F4}");
+            string pHolm = r.IsBaseline ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.HolmP:F4}");
+            string pWilc = r.IsBaseline ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.WilcoxonP:F4}");
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"| {r.Policy} | {r.ShieldConfig} | {r.Mean:F2} +- {r.Sd:F2} | {r.Es95:F2} | {r.Throughput:F5} | {100.0 * r.IntervRate:F2}% | {100.0 * r.ViolRate:F2}% | {r.Blocks}/{r.NoProg}/{r.ForcedBypasses} | {diffStr} | {wtlStr} | {pSign} | {pHolm} | {pWilc} |"));
         }
         output.WriteLine();
     }
@@ -351,8 +443,8 @@ internal static class MaxPlusShieldBenchmark
     private static void RunExpCSection(
         TextWriter output,
         FlexibleManufacturingSystem fms,
-        (string Name, bool IsSlowAdaptive, Func<int, int, IDurationModel?, Random?, Func<AbstractEvent, int, float>?, IShield?, ShieldRunMetrics?, (TimedSequence Seq, double Mk)> Run)[] policies,
-        (string Label, Func<IShield?> Factory)[] shields,
+        (string Name, bool IsSlowAdaptive, Func<int, int, IDurationModel?, Random?, Func<AbstractEvent, int, float>?, IShield?, ShieldRunMetrics?, bool, (TimedSequence Seq, double Mk)> Run)[] policies,
+        (string Label, bool Passive, Func<IShield?> Factory)[] shields,
         StreamWriter csv)
     {
         var nomDurs = fms.InitialScheduler.TimeTable
@@ -360,56 +452,152 @@ internal static class MaxPlusShieldBenchmark
             .GroupBy(pair => pair.Item1.ToString() ?? string.Empty)
             .ToDictionary(g => g.Key, g => g.First().Item2, StringComparer.Ordinal);
 
-        Func<AbstractEvent, int, float> Slowdown(string[] endLabels, float mult) =>
+        Func<Func<AbstractEvent, int, float>> SlowdownFactory(string[] endLabels, float mult) => () =>
             (ev, obs) => (obs >= 44 && endLabels.Contains(ev.ToString()) && nomDurs.TryGetValue(ev.ToString() ?? "", out float d))
                 ? d * mult : -1f;
 
-        Func<AbstractEvent, int, float> Breakdown(string endLabel, float extraSeconds)
+        // Strict per-run one-shot breakdown on the first occurrence of endLabel after batch 1 (obs >= 44)
+        Func<Func<AbstractEvent, int, float>> OneShotBreakdownFactory(string endLabel, float extraSeconds) => () =>
         {
-            return (ev, obs) => (obs >= 44 && obs < 55 && ev.ToString() == endLabel && nomDurs.TryGetValue(endLabel, out float d))
-                ? d + extraSeconds : -1f;
-        }
+            bool fired = false;
+            return (ev, obs) =>
+            {
+                if (!fired && obs >= 44 && ev.ToString() == endLabel && nomDurs.TryGetValue(endLabel, out float d))
+                {
+                    fired = true;
+                    return d + extraSeconds;
+                }
+                return -1f;
+            };
+        };
 
         string[] robotEnds = ["32", "34", "36", "38", "30"];
         string[] millEnds = ["52", "54"];
-        var scenarios = new (string Name, Func<AbstractEvent, int, float> Override)[]
+        var scenarios = new (string Name, bool RunMc30, Func<Func<AbstractEvent, int, float>> OverrideFactory)[]
         {
-            ("Robot 1.5x (b2+)", Slowdown(robotEnds, 1.5f)),
-            ("Robot 2.0x (b2+)", Slowdown(robotEnds, 2.0f)),
-            ("Robot 2.5x (b2+)", Slowdown(robotEnds, 2.5f)),
-            ("Mill 1.5x (b2+)", Slowdown(millEnds, 1.5f)),
-            ("Mill 2.0x (b2+)", Slowdown(millEnds, 2.0f)),
-            ("Mill 2.5x (b2+)", Slowdown(millEnds, 2.5f)),
-            ("Robot Breakdown +80s", Breakdown("32", 80f)),
-            ("Robot Breakdown +115s", Breakdown("32", 115f)),
-            ("Robot Breakdown +150s", Breakdown("32", 150f))
+            ("Robot 1.5x (b2+)", true, SlowdownFactory(robotEnds, 1.5f)),
+            ("Robot 2.0x (b2+)", false, SlowdownFactory(robotEnds, 2.0f)),
+            ("Robot 2.5x (b2+)", false, SlowdownFactory(robotEnds, 2.5f)),
+            ("Mill 1.5x (b2+)", false, SlowdownFactory(millEnds, 1.5f)),
+            ("Mill 2.0x (b2+)", false, SlowdownFactory(millEnds, 2.0f)),
+            ("Mill 2.5x (b2+)", true, SlowdownFactory(millEnds, 2.5f)),
+            ("Robot Breakdown +80s (one-shot)", false, OneShotBreakdownFactory("32", 80f)),
+            ("Robot Breakdown +115s (one-shot)", true, OneShotBreakdownFactory("32", 115f)),
+            ("Robot Breakdown +150s (one-shot)", false, OneShotBreakdownFactory("32", 150f))
         };
 
-        output.WriteLine("## Exp (c) — Strong Regime Shifts & Machine Breakdowns (b = 10, T4 Two-Threshold Shielding)");
-        output.WriteLine("| Scenario | Policy | Shield Config | Makespan | Throughput (b/s) | Interv. % | Viol. % | Blk/NoProg | Delta vs Unshielded |");
+        output.WriteLine("## Exp (c.1) — Deterministic Stress Tests (b = 10, One-Shot Breakdowns, Explicit Single vs T4 Claim-Envelope Monitoring)");
+        output.WriteLine("- Note: T4 Split keeps TestSlack=0 (identical action filter to Single) and relaxes ClaimSlack (monitoring/reporting envelope). Unshielded is passively monitored under both envelopes for fair comparison.");
+        output.WriteLine("| Scenario | Policy | Shield Config | Makespan | Throughput (b/s) | Interv. % | Viol. % | Blk/NoProg/Byp | Delta vs Unshielded |");
         output.WriteLine("|---|---|---|---:|---:|---:|---:|---:|---:|");
 
-        foreach (var (sName, ov) in scenarios)
+        foreach (var (sName, _, ovFactory) in scenarios)
         {
             foreach (var (pName, _, run) in policies)
             {
                 double uMk = 0;
-                foreach (var (cfgLabel, factory) in shields)
+                foreach (var (cfgLabel, passive, factory) in shields)
                 {
-                    bool isShielded = cfgLabel != "Unshielded";
                     var sh = factory();
-                    var met = isShielded ? new ShieldRunMetrics() : null;
-                    var (seq, mk) = run(10, 1000, null, new Random(42), ov, sh, met);
-                    if (!isShielded) uMk = mk;
+                    var met = new ShieldRunMetrics();
+                    var (seq, mk) = run(10, 1000, null, new Random(42), ovFactory(), sh, met, passive);
+                    if (cfgLabel == shields[0].Label) uMk = mk;
                     int blk = seq.Completed ? 0 : 1;
-                    int np = met?.NoProgressRejections ?? 0;
-                    string iStr = isShielded ? string.Create(CultureInfo.InvariantCulture, $"{100.0 * (met?.InterventionRate ?? 0):F2}%") : "-";
-                    string vStr = isShielded ? string.Create(CultureInfo.InvariantCulture, $"{100.0 * (met?.ViolationRate ?? 0):F2}%") : "-";
-                    string dStr = isShielded ? string.Create(CultureInfo.InvariantCulture, $"{mk - uMk:+0.00;-0.00;0.00}") : "baseline";
+                    string dStr = passive ? "baseline" : string.Create(CultureInfo.InvariantCulture, $"{mk - uMk:+0.00;-0.00;0.00}");
                     output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                        $"| {sName} | {pName} | {cfgLabel} | {mk:F2} | {10.0 / mk:F5} | {iStr} | {vStr} | {blk}/{np} | {dStr} |"));
-                    csv.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                        $"{sName},Det,{cfgLabel},{pName},42,{mk:F6},{10.0 / mk:F8},{seq.Completed},{met?.InterventionRate ?? 0:F6},{met?.ViolationRate ?? 0:F6},{np}"));
+                        $"| {sName} | {pName} | {cfgLabel} | {mk:F2} | {10.0 / mk:F5} | {100.0 * met.InterventionRate:F2}% | {100.0 * met.ViolationRate:F2}% | {blk}/{met.NoProgressRejections}/{met.ForcedBypasses} | {dStr} |"));
+                    csv.WriteLine(string.Join(",",
+                        CsvEscape(sName), "Det", CsvEscape(cfgLabel), CsvEscape(pName), "42",
+                        mk.ToString("F6", CultureInfo.InvariantCulture),
+                        (10.0 / mk).ToString("F8", CultureInfo.InvariantCulture),
+                        seq.Completed.ToString(),
+                        met.InterventionRate.ToString("F6", CultureInfo.InvariantCulture),
+                        met.ViolationRate.ToString("F6", CultureInfo.InvariantCulture),
+                        met.NoProgressRejections.ToString(CultureInfo.InvariantCulture),
+                        met.WaitFallbacks.ToString(CultureInfo.InvariantCulture),
+                        met.ForcedBypasses.ToString(CultureInfo.InvariantCulture)));
+                }
+            }
+        }
+        output.WriteLine();
+
+        // Exp (c.2): Stochastic MC30 on representative disruptions (Robot 1.5x, Mill 2.5x, Breakdown +115s)
+        var dm = new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f);
+        var mcPolicies = policies.Where(p => p.Name is "Static SMDP" or "Adversarial Worst-Q").ToArray();
+        var mcShields = shields.Where(s => s.Label is "Unshielded (mon: eps=5% Single)" or "Unshielded (mon: T4 kc=0.5)" or "Coupled eps=5% (Single)" or "T4 Split (kt=0; kc=0.5)").ToArray();
+
+        output.WriteLine("## Exp (c.2) — Stochastic Disruption MC30 (b = 10, n = 30, seeds 100..129, CV=0.35 + Shock)");
+        output.WriteLine("| Scenario | Policy | Shield Config | Makespan (Mean +- SD) | ES95 | Interv. % | Viol. % | Blk/NoProg/Byp | Paired Diff vs Unshielded (95% t-CI) | W/T/L | Sign p |");
+        output.WriteLine("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+        foreach (var (sName, runMc, ovFactory) in scenarios)
+        {
+            if (!runMc) continue;
+            foreach (var (pName, _, run) in mcPolicies)
+            {
+                double[]? uMks = null;
+                foreach (var (cfgLabel, passive, factory) in mcShields)
+                {
+                    var mks = new double[30];
+                    var intervs = new double[30];
+                    var viols = new double[30];
+                    var noProgs = new int[30];
+                    var waits = new int[30];
+                    var byps = new int[30];
+                    var comp = new bool[30];
+
+                    Parallel.For(0, 30, i =>
+                    {
+                        var sh = factory();
+                        var met = new ShieldRunMetrics();
+                        var (seq, mk) = run(10, 1000 + i, dm, new Random(100 + i), ovFactory(), sh, met, passive);
+                        mks[i] = mk;
+                        comp[i] = seq.Completed;
+                        intervs[i] = met.InterventionRate;
+                        viols[i] = met.ViolationRate;
+                        noProgs[i] = met.NoProgressRejections;
+                        waits[i] = met.WaitFallbacks;
+                        byps[i] = met.ForcedBypasses;
+                    });
+
+                    for (int i = 0; i < 30; i++)
+                    {
+                        csv.WriteLine(string.Join(",",
+                            CsvEscape(sName), "MC30", CsvEscape(cfgLabel), CsvEscape(pName),
+                            (100 + i).ToString(CultureInfo.InvariantCulture),
+                            mks[i].ToString("F6", CultureInfo.InvariantCulture),
+                            (10.0 / mks[i]).ToString("F8", CultureInfo.InvariantCulture),
+                            comp[i].ToString(),
+                            intervs[i].ToString("F6", CultureInfo.InvariantCulture),
+                            viols[i].ToString("F6", CultureInfo.InvariantCulture),
+                            noProgs[i].ToString(CultureInfo.InvariantCulture),
+                            waits[i].ToString(CultureInfo.InvariantCulture),
+                            byps[i].ToString(CultureInfo.InvariantCulture)));
+                    }
+
+                    if (cfgLabel == mcShields[0].Label) uMks = mks;
+                    double mean = mks.Average();
+                    double sd = Math.Sqrt(mks.Sum(v => (v - mean) * (v - mean)) / 29.0);
+                    double es95 = ComputeEmpiricalES(mks, 0.95);
+                    string diffStr = "baseline", wtlStr = "-", pStr = "-";
+                    if (!passive && uMks is not null)
+                    {
+                        int w = 0, t = 0, l = 0;
+                        var diffs = new double[30];
+                        for (int i = 0; i < 30; i++)
+                        {
+                            diffs[i] = mks[i] - uMks[i];
+                            if (diffs[i] < -1e-6) w++; else if (diffs[i] > 1e-6) l++; else t++;
+                        }
+                        double dM = diffs.Average();
+                        double dS = Math.Sqrt(diffs.Sum(d => (d - dM) * (d - dM)) / 29.0);
+                        double half = TCrit29 * dS / Math.Sqrt(30.0);
+                        diffStr = string.Create(CultureInfo.InvariantCulture, $"{dM:+0.00;-0.00;0.00} [{dM - half:+0.00;-0.00;0.00}, {dM + half:+0.00;-0.00;0.00}]");
+                        wtlStr = $"{w}/{t}/{l}";
+                        pStr = string.Create(CultureInfo.InvariantCulture, $"{TwoSidedSignTestP(w, l):F4}");
+                    }
+                    output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                        $"| {sName} | {pName} | {cfgLabel} | {mean:F2} +- {sd:F2} | {es95:F2} | {100.0 * intervs.Average():F2}% | {100.0 * viols.Average():F2}% | {comp.Count(c => !c)}/{noProgs.Sum()}/{byps.Sum()} | {diffStr} | {wtlStr} | {pStr} |"));
                 }
             }
         }
@@ -423,40 +611,53 @@ internal static class MaxPlusShieldBenchmark
         SctMdpModel model,
         CoupledFmsReference coupled,
         UltraDES.MaxPlus.Shielding.SustainableRateCertificate certEps5,
-        UltraDES.MaxPlus.Shielding.SustainableRateCertificate certSidakQ95,
-        StreamWriter csv)
+        StreamWriter csvTrain,
+        StreamWriter csvEval)
     {
         const int batch = 2;
         const int episodes = 100;
-        const int nSeeds = 5;
+        const int nSeeds = 30;
+        const int nEvalSeeds = 30;
         var dm = new TruncatedNormalDurationModel(0.35f, 0.2f, 3.0f);
         var table = fms.Transitions;
         var eventToId = new Dictionary<AbstractEvent, int>(model.Events.Length);
         for (int i = 0; i < model.Events.Length; i++) eventToId[model.Events[i]] = i;
 
-        var configs = new (string Label, Func<IShield?> Factory)[]
+        var trainConfigs = new (string Label, bool Shielded)[]
         {
-            ("Unshielded Q-Learning", () => null),
-            ("Shielded Q-Learning (eps=5%)", () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, certEps5, batch)),
-            ("Shielded Q-Learning (Sidak Q95)", () => FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, certSidakQ95, batch))
+            ("Unshielded Q-Learning", false),
+            ("Shielded Q-Learning (eps=5%; masked target)", true)
         };
 
-        output.WriteLine("## Exp (b) — Shield Inside Tabular Q-Learning Training from Episode 0 (FMS b = 2, 100 episodes x 5 seeds, TruncatedNormal CV=0.35)");
-        output.WriteLine("| Config | Ep 1-20 Mean | Ep 21-50 Mean | Ep 51-100 Mean | Train CVaR95 | Train CVaR99 | Interv. % | Viol. % | Blk/NoProg | Final Greedy MC30 (Mean +- SD, CVaR95) |");
-        output.WriteLine("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+        // Store per-seed greedy evaluation means for 2x2 paired training-seed-level inference
+        var evalSeedMeans = new Dictionary<(string Train, string Eval), double[]>();
+        var evalAllMks = new Dictionary<(string Train, string Eval), double[]>();
+        var evalAllViols = new Dictionary<(string Train, string Eval), double[]>();
+        var evalBlocks = new Dictionary<(string Train, string Eval), int>();
 
-        foreach (var (cfgLabel, shieldFactory) in configs)
+        output.WriteLine("## Exp (b.1) — Shield Inside Tabular Q-Learning Training (FMS b = 2, n = 30 training seeds x 100 episodes, Masked Bellman Target)");
+        output.WriteLine("| Train Config | Ep 1-20 | Ep 21-50 | Ep 51-100 | Train ES95 | Train ES99 | Interv. % | Viol. % (eps=5% env) | Blk/NoProg/Byp |");
+        output.WriteLine("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+        foreach (var (cfgLabel, isShielded) in trainConfigs)
         {
-            bool isShielded = cfgLabel != "Unshielded Q-Learning";
-            var allTrainMks = new List<double>(episodes * nSeeds);
-            var ep1_20 = new List<double>();
-            var ep21_50 = new List<double>();
-            var ep51_100 = new List<double>();
-            double sumInterv = 0, sumViol = 0;
-            int totalBlocks = 0, totalNoProg = 0;
-            var greedyEvalMks = new List<double>();
+            var trainMks = new double[nSeeds, episodes];
+            var trainComp = new bool[nSeeds, episodes];
+            var trainInterv = new double[nSeeds, episodes];
+            var trainViol = new double[nSeeds, episodes];
+            var trainNoProg = new int[nSeeds, episodes];
+            var trainByp = new int[nSeeds, episodes];
 
-            for (int s = 0; s < nSeeds; s++)
+            var evalUnshMks = new double[nSeeds, nEvalSeeds];
+            var evalUnshComp = new bool[nSeeds, nEvalSeeds];
+            var evalUnshViol = new double[nSeeds, nEvalSeeds];
+            var evalShMks = new double[nSeeds, nEvalSeeds];
+            var evalShComp = new bool[nSeeds, nEvalSeeds];
+            var evalShInterv = new double[nSeeds, nEvalSeeds];
+            var evalShViol = new double[nSeeds, nEvalSeeds];
+            var evalShByp = new int[nSeeds, nEvalSeeds];
+
+            Parallel.For(0, nSeeds, s =>
             {
                 var qTable = new Dictionary<(int StateId, int EventId), double>();
                 var trainRng = new Random(500 + s);
@@ -465,16 +666,15 @@ internal static class MaxPlusShieldBenchmark
                 for (int ep = 0; ep < episodes; ep++)
                 {
                     double epsExplore = 0.40 * Math.Pow(0.975, ep);
-                    var shield = shieldFactory();
-                    var metrics = isShielded ? new ShieldRunMetrics() : null;
+                    // Always attach monitor adapter so Unshielded violations are measured against the exact same eps=5% envelope
+                    var shield = FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, certEps5, batch);
+                    var metrics = new ShieldRunMetrics();
                     var durRng = new Random(2000 + s * 1000 + ep);
 
                     var state = fms.InitialState;
                     var scheduler = fms.InitialScheduler;
                     var remaining = fms.InitialRestrition(batch);
-                    ShieldState? shieldState = shield is not null
-                        ? new ShieldState(state, new double[8], new int[8], 0, 0.0, false)
-                        : null;
+                    var shieldState = new ShieldState(state, new double[8], new int[8], 0, 0.0, false);
 
                     int prevSId = -1, prevEvId = -1;
                     double prevTime = 0.0;
@@ -492,45 +692,54 @@ internal static class MaxPlusShieldBenchmark
                         var enabled = table[state];
                         var timed = scheduler.Enabled;
                         int sId = model.TryGetIndex(state, out int idx) ? idx : -1;
-
-                        if (shieldState is not null)
-                        {
-                            bool hasUnctrl = scheduler.ActiveClocks.Any(kv => !kv.Key.IsControllable && float.IsFinite(kv.Value));
-                            shieldState = shieldState with { CurrentTime = scheduler.ElapsedTime, HasActiveUncontrollableTasks = hasUnctrl };
-                        }
+                        bool hasUnctrl = scheduler.ActiveClocks.Any(kv => !kv.Key.IsControllable && float.IsFinite(kv.Value));
+                        shieldState = shieldState with { CurrentTime = scheduler.ElapsedTime, HasActiveUncontrollableTasks = hasUnctrl };
 
                         var feasibleCtrls = enabled.Keys.Where(e => e.IsControllable && timed.Contains(e) && remaining.CanFire(e)).ToArray();
                         AbstractEvent? chosen = null;
+                        List<AbstractEvent>? allowedForTarget = null;
 
                         if (feasibleCtrls.Length > 0)
                         {
-                            // Epsilon-greedy ordering over feasible controllables
-                            AbstractEvent[] ordered;
-                            if (trainRng.NextDouble() < epsExplore)
-                                ordered = feasibleCtrls.OrderBy(_ => trainRng.NextDouble()).ToArray();
-                            else
-                                ordered = feasibleCtrls.OrderByDescending(e => qTable.GetValueOrDefault((sId, eventToId[e]), 0.0)).ToArray();
+                            AbstractEvent[] ordered = trainRng.NextDouble() < epsExplore
+                                ? feasibleCtrls.OrderBy(_ => trainRng.NextDouble()).ToArray()
+                                : feasibleCtrls.OrderByDescending(e => qTable.GetValueOrDefault((sId, eventToId[e]), 0.0)).ToArray();
 
-                            if (shield is null || shieldState is null)
+                            if (!isShielded)
                             {
                                 chosen = ordered[0];
                             }
                             else
                             {
-                                metrics!.TotalDecisions++;
+                                metrics.TotalDecisions++;
+                                allowedForTarget = [];
                                 for (int k = 0; k < ordered.Length; k++)
                                 {
                                     var dec = shield.Evaluate(shieldState, ordered[k]);
-                                    if (dec.Allowed) { chosen = ordered[k]; break; }
-                                    if (k == 0) metrics.Interventions++;
-                                    if (dec.Verdict == ShieldVerdict.DeniedNoProgress) metrics.NoProgressRejections++;
+                                    if (dec.Allowed)
+                                    {
+                                        allowedForTarget.Add(ordered[k]);
+                                        chosen ??= ordered[k];
+                                    }
+                                    else
+                                    {
+                                        if (k == 0) metrics.Interventions++;
+                                        if (dec.Verdict == ShieldVerdict.DeniedNoProgress) metrics.NoProgressRejections++;
+                                    }
                                 }
                             }
                         }
 
-                        chosen ??= enabled.Keys.Where(e => !e.IsControllable && timed.Contains(e))
-                            .OrderBy(e => scheduler[e]).ThenBy(e => e.ToString(), StringComparer.Ordinal).FirstOrDefault();
-                        if (chosen is null && feasibleCtrls.Length > 0) chosen = feasibleCtrls[0];
+                        if (chosen is null)
+                        {
+                            chosen = enabled.Keys.Where(e => !e.IsControllable && timed.Contains(e))
+                                .OrderBy(e => scheduler[e]).ThenBy(e => e.ToString(), StringComparer.Ordinal).FirstOrDefault();
+                            if (chosen is null && feasibleCtrls.Length > 0)
+                            {
+                                chosen = feasibleCtrls[0];
+                                if (isShielded) metrics.ForcedBypasses++;
+                            }
+                        }
                         if (chosen is null) break;
 
                         double prevElapsed = scheduler.ElapsedTime;
@@ -538,25 +747,23 @@ internal static class MaxPlusShieldBenchmark
                         state = enabled[chosen];
                         if (chosen.IsControllable) remaining = remaining.Update(chosen);
 
-                        if (shield is not null && shieldState is not null)
+                        shieldState = shield.Advance(shieldState, chosen, null, null, state, scheduler.ElapsedTime, null);
+                        if (!chosen.IsControllable)
                         {
-                            shieldState = shield.Advance(shieldState, chosen, null, null, state, scheduler.ElapsedTime, null);
-                            if (!chosen.IsControllable && metrics is not null)
-                            {
-                                var mon = shield.Monitor(shieldState, chosen);
-                                metrics.Checkpoints++;
-                                if (!mon.Allowed) metrics.EnvelopeViolations++;
-                            }
+                            var mon = shield.Monitor(shieldState, chosen);
+                            metrics.Checkpoints++;
+                            if (mon.EnvelopeExcess > 1e-6) metrics.EnvelopeViolations++;
                         }
 
-                        // Tabular Q-learning update on controllable transitions (reward = -dt)
+                        // Masked Bellman target during shielded training (never bootstraps over prohibited actions)
                         if (chosen.IsControllable && sId >= 0)
                         {
                             if (prevSId >= 0 && prevEvId >= 0)
                             {
                                 double r = -(prevElapsed - prevTime);
-                                double maxNext = feasibleCtrls.Length > 0
-                                    ? feasibleCtrls.Max(e => qTable.GetValueOrDefault((sId, eventToId[e]), 0.0))
+                                var targetPool = isShielded && allowedForTarget is { Count: > 0 } ? allowedForTarget : (IReadOnlyList<AbstractEvent>)feasibleCtrls;
+                                double maxNext = targetPool.Count > 0
+                                    ? targetPool.Max(e => qTable.GetValueOrDefault((sId, eventToId[e]), 0.0))
                                     : 0.0;
                                 double oldQ = qTable.GetValueOrDefault((prevSId, prevEvId), 0.0);
                                 qTable[(prevSId, prevEvId)] = oldQ + alpha * (r + gammaQ * maxNext - oldQ);
@@ -574,23 +781,15 @@ internal static class MaxPlusShieldBenchmark
                         qTable[(prevSId, prevEvId)] = oldQ + alpha * (rTerm - oldQ);
                     }
 
-                    double mk = scheduler.ElapsedTime;
-                    allTrainMks.Add(mk);
-                    if (ep < 20) ep1_20.Add(mk);
-                    else if (ep < 50) ep21_50.Add(mk);
-                    else ep51_100.Add(mk);
-                    if (!completed) totalBlocks++;
-                    if (metrics is not null)
-                    {
-                        sumInterv += metrics.InterventionRate;
-                        sumViol += metrics.ViolationRate;
-                        totalNoProg += metrics.NoProgressRejections;
-                    }
-                    csv.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                        $"{cfgLabel},{s},{ep + 1},{mk:F6},{completed},{metrics?.InterventionRate ?? 0:F6},{metrics?.ViolationRate ?? 0:F6},{metrics?.NoProgressRejections ?? 0}"));
+                    trainMks[s, ep] = scheduler.ElapsedTime;
+                    trainComp[s, ep] = completed;
+                    trainInterv[s, ep] = metrics.InterventionRate;
+                    trainViol[s, ep] = metrics.ViolationRate;
+                    trainNoProg[s, ep] = metrics.NoProgressRejections;
+                    trainByp[s, ep] = metrics.ForcedBypasses;
                 }
 
-                // Greedy evaluation on 30 MC test seeds (100..129)
+                // 2x2 Factorial Greedy Evaluation on 30 MC test seeds (100..129): Eval Unshielded AND Eval Shielded (eps=5%)
                 Func<AbstractState, IReadOnlyList<(AbstractEvent Event, double Value)>> greedyRank =
                     st =>
                     {
@@ -601,40 +800,171 @@ internal static class MaxPlusShieldBenchmark
                             .OrderByDescending(p => p.Item2).ToArray();
                     };
 
-                for (int i = 0; i < 30; i++)
+                for (int i = 0; i < nEvalSeeds; i++)
                 {
-                    var evalShield = shieldFactory();
-                    var (_, gMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
-                        fms, batch, greedyRank, dm, new Random(100 + i), shield: evalShield);
-                    greedyEvalMks.Add(gMk);
+                    var uMet = new ShieldRunMetrics();
+                    var (uSeq, uMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+                        fms, batch, greedyRank, dm, new Random(100 + i),
+                        shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, certEps5, batch),
+                        shieldMetrics: uMet, passiveMonitorOnly: true);
+                    evalUnshMks[s, i] = uMk;
+                    evalUnshComp[s, i] = uSeq.Completed;
+                    evalUnshViol[s, i] = uMet.ViolationRate;
+
+                    var sMet = new ShieldRunMetrics();
+                    var (sSeq, sMk) = AdaptiveTimedSequenceGeneration.RunStaticMonolithic(
+                        fms, batch, greedyRank, dm, new Random(100 + i),
+                        shield: FmsFormalShieldFactory.CreateCoupledAdapter(fms, coupled, certEps5, batch),
+                        shieldMetrics: sMet, passiveMonitorOnly: false);
+                    evalShMks[s, i] = sMk;
+                    evalShComp[s, i] = sSeq.Completed;
+                    evalShInterv[s, i] = sMet.InterventionRate;
+                    evalShViol[s, i] = sMet.ViolationRate;
+                    evalShByp[s, i] = sMet.ForcedBypasses;
+                }
+            });
+
+            var allTrain = new List<double>(nSeeds * episodes);
+            var ep1_20 = new List<double>();
+            var ep21_50 = new List<double>();
+            var ep51_100 = new List<double>();
+            double sumI = 0, sumV = 0;
+            int totBlk = 0, totNp = 0, totByp = 0;
+
+            for (int s = 0; s < nSeeds; s++)
+            {
+                for (int ep = 0; ep < episodes; ep++)
+                {
+                    double mk = trainMks[s, ep];
+                    allTrain.Add(mk);
+                    if (ep < 20) ep1_20.Add(mk); else if (ep < 50) ep21_50.Add(mk); else ep51_100.Add(mk);
+                    sumI += trainInterv[s, ep];
+                    sumV += trainViol[s, ep];
+                    if (!trainComp[s, ep]) totBlk++;
+                    totNp += trainNoProg[s, ep];
+                    totByp += trainByp[s, ep];
+                    csvTrain.WriteLine(string.Join(",",
+                        CsvEscape(cfgLabel), s.ToString(CultureInfo.InvariantCulture), (ep + 1).ToString(CultureInfo.InvariantCulture),
+                        mk.ToString("F6", CultureInfo.InvariantCulture), trainComp[s, ep].ToString(),
+                        trainInterv[s, ep].ToString("F6", CultureInfo.InvariantCulture),
+                        trainViol[s, ep].ToString("F6", CultureInfo.InvariantCulture),
+                        trainNoProg[s, ep].ToString(CultureInfo.InvariantCulture),
+                        trainByp[s, ep].ToString(CultureInfo.InvariantCulture)));
                 }
             }
 
-            var arr = allTrainMks.ToArray();
-            double cvar95 = ComputeCVaR(arr, 0.95);
-            double cvar99 = ComputeCVaR(arr, 0.99);
-            double gMean = greedyEvalMks.Average();
-            double gSd = Math.Sqrt(greedyEvalMks.Sum(v => (v - gMean) * (v - gMean)) / (greedyEvalMks.Count - 1));
-            double gCvar95 = ComputeCVaR(greedyEvalMks.ToArray(), 0.95);
-            string iStr = isShielded ? string.Create(CultureInfo.InvariantCulture, $"{100.0 * sumInterv / (episodes * nSeeds):F2}%") : "-";
-            string vStr = isShielded ? string.Create(CultureInfo.InvariantCulture, $"{100.0 * sumViol / (episodes * nSeeds):F2}%") : "-";
-
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"| {cfgLabel} | {ep1_20.Average():F2} | {ep21_50.Average():F2} | {ep51_100.Average():F2} | {cvar95:F2} | {cvar99:F2} | {iStr} | {vStr} | {totalBlocks}/{totalNoProg} | {gMean:F2} +- {gSd:F2} (CVaR95={gCvar95:F2}) |"));
+                $"| {cfgLabel} | {ep1_20.Average():F2} | {ep21_50.Average():F2} | {ep51_100.Average():F2} | {ComputeEmpiricalES(allTrain.ToArray(), 0.95):F2} | {ComputeEmpiricalES(allTrain.ToArray(), 0.99):F2} | {100.0 * sumI / (nSeeds * episodes):F2}% | {100.0 * sumV / (nSeeds * episodes):F2}% | {totBlk}/{totNp}/{totByp} |"));
+
+            void RecordEval(string evalLabel, double[,] mks, bool[,] comp, double[,]? interv, double[,] viol, int[,]? byp)
+            {
+                var seedMeans = new double[nSeeds];
+                var pooled = new double[nSeeds * nEvalSeeds];
+                var pooledV = new double[nSeeds * nEvalSeeds];
+                int blk = 0;
+                for (int s = 0; s < nSeeds; s++)
+                {
+                    double sm = 0;
+                    for (int i = 0; i < nEvalSeeds; i++)
+                    {
+                        double mk = mks[s, i];
+                        sm += mk;
+                        pooled[s * nEvalSeeds + i] = mk;
+                        pooledV[s * nEvalSeeds + i] = viol[s, i];
+                        if (!comp[s, i]) blk++;
+                        csvEval.WriteLine(string.Join(",",
+                            CsvEscape(cfgLabel), CsvEscape(evalLabel),
+                            s.ToString(CultureInfo.InvariantCulture), (100 + i).ToString(CultureInfo.InvariantCulture),
+                            mk.ToString("F6", CultureInfo.InvariantCulture), comp[s, i].ToString(),
+                            (interv is not null ? interv[s, i] : 0.0).ToString("F6", CultureInfo.InvariantCulture),
+                            viol[s, i].ToString("F6", CultureInfo.InvariantCulture),
+                            (byp is not null ? byp[s, i] : 0).ToString(CultureInfo.InvariantCulture)));
+                    }
+                    seedMeans[s] = sm / nEvalSeeds;
+                }
+                evalSeedMeans[(cfgLabel, evalLabel)] = seedMeans;
+                evalAllMks[(cfgLabel, evalLabel)] = pooled;
+                evalAllViols[(cfgLabel, evalLabel)] = pooledV;
+                evalBlocks[(cfgLabel, evalLabel)] = blk;
+            }
+
+            RecordEval("Eval Unshielded", evalUnshMks, evalUnshComp, null, evalUnshViol, null);
+            RecordEval("Eval Shielded (eps=5%)", evalShMks, evalShComp, evalShInterv, evalShViol, evalShByp);
+        }
+        output.WriteLine();
+
+        // Print 2x2 Factorial Summary with Paired Training-Seed-Level Inference (n = 30 seeds)
+        output.WriteLine("## Exp (b.2) — 2x2 Factorial Greedy Evaluation (n = 30 independent training seeds x 30 MC test seeds = 900 evals/cell)");
+        output.WriteLine("| Train Config | Eval Config | Seed-Mean Makespan (Mean +- SD, n=30) | Pooled ES95 (n=900) | Viol. % (eps=5%) | Blocks | Paired Diff vs (Unsh/Unsh) [95% t-CI, n=30 seeds] | W/T/L | Sign p | Wilc p |");
+        output.WriteLine("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+        var baseSeedMeans = evalSeedMeans[("Unshielded Q-Learning", "Eval Unshielded")];
+        foreach (var (tr, _) in trainConfigs)
+        {
+            foreach (var ev in new[] { "Eval Unshielded", "Eval Shielded (eps=5%)" })
+            {
+                var sm = evalSeedMeans[(tr, ev)];
+                double mean = sm.Average();
+                double sd = Math.Sqrt(sm.Sum(v => (v - mean) * (v - mean)) / (nSeeds - 1));
+                double es95 = ComputeEmpiricalES(evalAllMks[(tr, ev)], 0.95);
+                double vRate = evalAllViols[(tr, ev)].Average();
+                int blk = evalBlocks[(tr, ev)];
+                bool isBase = tr == "Unshielded Q-Learning" && ev == "Eval Unshielded";
+
+                string diffStr = "baseline", wtlStr = "-", pSign = "-", pWilc = "-";
+                if (!isBase)
+                {
+                    var diffs = new double[nSeeds];
+                    int w = 0, t = 0, l = 0;
+                    for (int s = 0; s < nSeeds; s++)
+                    {
+                        diffs[s] = sm[s] - baseSeedMeans[s];
+                        if (diffs[s] < -1e-6) w++; else if (diffs[s] > 1e-6) l++; else t++;
+                    }
+                    double dM = diffs.Average();
+                    double dS = Math.Sqrt(diffs.Sum(d => (d - dM) * (d - dM)) / (nSeeds - 1));
+                    double half = TCrit29 * dS / Math.Sqrt(nSeeds);
+                    diffStr = string.Create(CultureInfo.InvariantCulture, $"{dM:+0.00;-0.00;0.00} [{dM - half:+0.00;-0.00;0.00}, {dM + half:+0.00;-0.00;0.00}]");
+                    wtlStr = $"{w}/{t}/{l}";
+                    pSign = string.Create(CultureInfo.InvariantCulture, $"{TwoSidedSignTestP(w, l):F4}");
+                    pWilc = string.Create(CultureInfo.InvariantCulture, $"{TwoSidedWilcoxonSignedRankP(diffs):F4}");
+                }
+                output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                    $"| {tr} | {ev} | {mean:F2} +- {sd:F2} | {es95:F2} | {100.0 * vRate:F2}% | {blk} | {diffStr} | {wtlStr} | {pSign} | {pWilc} |"));
+            }
         }
         output.WriteLine();
     }
 #endif
 
-    private static double ComputeCVaR(double[] values, double alpha)
+    /// <summary>
+    /// Exact continuous-tail Empirical Expected Shortfall (Rockafellar-Uryasev ES_alpha) with IEEE-754 boundary rounding.
+    /// For tail mass m = round((1 - alpha) * n, 12), takes floor(m) largest values plus fractional weight (m - floor(m)) on the next value, divided by m.
+    /// </summary>
+    public static double ComputeEmpiricalES(double[] values, double alpha)
     {
         if (values.Length == 0) return 0.0;
         var sorted = (double[])values.Clone();
         Array.Sort(sorted);
-        int tailCount = Math.Max(1, (int)Math.Ceiling((1.0 - alpha) * sorted.Length));
-        double sum = 0;
-        for (int i = sorted.Length - tailCount; i < sorted.Length; i++) sum += sorted[i];
-        return sum / tailCount;
+        double tailMass = Math.Round((1.0 - alpha) * sorted.Length, 12);
+        if (tailMass <= 0.0) return sorted[^1];
+        if (tailMass >= sorted.Length) return sorted.Average();
+
+        int full = (int)Math.Floor(tailMass);
+        double frac = tailMass - full;
+        double sum = 0.0;
+        for (int i = sorted.Length - full; i < sorted.Length; i++)
+            sum += sorted[i];
+        if (frac > 1e-12 && sorted.Length - full - 1 >= 0)
+            sum += frac * sorted[sorted.Length - full - 1];
+        return sum / tailMass;
+    }
+
+    /// <summary>RFC-4180 CSV field escaping.</summary>
+    public static string CsvEscape(string field)
+    {
+        if (field.IndexOfAny([',', '"', '\n', '\r']) < 0) return field;
+        return "\"" + field.Replace("\"", "\"\"") + "\"";
     }
 
     private static string? ReadString(string[] args, string flag)
@@ -645,7 +975,7 @@ internal static class MaxPlusShieldBenchmark
         return null;
     }
 
-    private static double TwoSidedSignTestP(int wins, int losses)
+    internal static double TwoSidedSignTestP(int wins, int losses)
     {
         int n = wins + losses;
         if (n == 0) return 1.0;
@@ -654,6 +984,41 @@ internal static class MaxPlusShieldBenchmark
         for (int i = 0; i <= k; i++)
             tail += BinomialCoeff(n, i) * Math.Pow(0.5, n);
         return Math.Min(1.0, 2.0 * tail);
+    }
+
+    private static double TwoSidedWilcoxonSignedRankP(double[] diffs)
+    {
+        var nz = diffs.Where(d => Math.Abs(d) > 1e-9).ToArray();
+        int n = nz.Length;
+        if (n == 0) return 1.0;
+        var ranked = nz.Select(d => (Abs: Math.Abs(d), Sign: d > 0 ? 1 : -1)).OrderBy(x => x.Abs).ToArray();
+        double wPlus = 0, wMinus = 0;
+        int i = 0;
+        while (i < n)
+        {
+            int j = i + 1;
+            while (j < n && Math.Abs(ranked[j].Abs - ranked[i].Abs) <= 1e-12) j++;
+            double avgRank = 0.5 * (i + 1 + j);
+            for (int k = i; k < j; k++)
+                if (ranked[k].Sign > 0) wPlus += avgRank; else wMinus += avgRank;
+            i = j;
+        }
+        double w = Math.Min(wPlus, wMinus);
+        double mean = n * (n + 1.0) / 4.0;
+        double sd = Math.Sqrt(n * (n + 1.0) * (2.0 * n + 1.0) / 24.0);
+        if (sd <= 0) return 1.0;
+        double z = Math.Max(0.0, (Math.Abs(w - mean) - 0.5) / sd);
+        return Math.Min(1.0, 2.0 * NormalUpperTail(z));
+    }
+
+    private static double NormalUpperTail(double z)
+    {
+        // Abramowitz & Stegun 7.1.26 erfc approximation
+        double x = z / Math.Sqrt(2.0);
+        double t = 1.0 / (1.0 + 0.3275911 * x);
+        double poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+        double erfc = poly * Math.Exp(-x * x);
+        return 0.5 * erfc;
     }
 
     private static double BinomialCoeff(int n, int k)

@@ -100,6 +100,12 @@ public sealed class ShieldRunMetrics
     /// <summary>Number of candidate evaluations rejected for violating the max-plus rate envelope.</summary>
     public int RateEnvelopeRejections { get; set; }
 
+    /// <summary>Number of decisions where all controllable proposals were denied and the plant waited for an active uncontrollable completion.</summary>
+    public int WaitFallbacks { get; set; }
+
+    /// <summary>Number of decisions where all controllable proposals were denied with no active uncontrollable task, forcing a liveness bypass.</summary>
+    public int ForcedBypasses { get; set; }
+
     /// <summary>Number of realized checkpoints where the actual state exceeded the certified envelope.</summary>
     public int EnvelopeViolations { get; set; }
 

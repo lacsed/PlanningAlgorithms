@@ -224,7 +224,7 @@ public static class FmsFormalShieldFactory
         var scheduler = fms.InitialScheduler;
         var dates = new double[allSlots.Length];
         var trajectory = new List<(MaxPlusVector, int, int)>(word.Length);
-        int plain = 0, painted = 0, completed = 0, prefix = 0;
+        int completed = 0, prefix = 0;
 
         foreach (var ev in word)
         {
@@ -233,12 +233,13 @@ public static class FmsFormalShieldFactory
             foreach (var slot in coupledPieces[ev].Upper.Keys)
                 dates[slotIdx[slot]] = t;
 
-            string lbl = ev.ToString() ?? string.Empty;
-            if (lbl == "64") plain++;
-            else if (lbl == "66") painted++;
-            int pairs = Math.Min(plain, painted);
-            prefix = pairs == completed ? prefix + 1 : 0;
-            completed = pairs;
+            // Match SustainableRateShield.NextBatch exactly: 44 events per FMS batch
+            prefix++;
+            if (prefix >= 44)
+            {
+                completed++;
+                prefix = 0;
+            }
             trajectory.Add((MaxPlusVector.FromValues(dates), completed, prefix));
         }
 
