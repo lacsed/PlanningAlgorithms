@@ -288,7 +288,7 @@ public static class FmsFormalShieldFactory
             new SustainableRateCertificateOptions(TestSlack: testSlack, ClaimSlack: claimSlack),
             probabilistic: new ProbabilisticCertificateOptions(
                 ConfidenceLevel: confidence,
-                HorizonOperations: horizonOpsOverride ?? batches * 44,
+                HorizonOperations: horizonOpsOverride ?? batches * 17,
                 Uncertainty: TruncatedNormalUncertainty.Mc30Default,
                 UseSidak: true));
         return raw.WithTransientOffset(reference.NominalTrajectory);

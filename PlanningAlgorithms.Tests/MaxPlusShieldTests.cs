@@ -150,7 +150,7 @@ public sealed class MaxPlusShieldTests
         Assert.Equal(157.0, cert0.CertifiedPeriod, 6);
         Assert.Equal(172.7, cert10.CertifiedPeriod, 6);
         Assert.True(cert0.EnvelopeOffset > 50.0); // 44-event aligned transient startup offset
-        Assert.True(q95B4.HorizonOperations == 176);
+        Assert.True(q95B4.HorizonOperations == 68);
 
         // Nominal b=2, 4, 10 must reproduce 429, 743, 1685 with 0% interventions and 0 violations
         var nomDurs = SemiMdpValueIterationSolver.ExtractNominalDurations(fms, model.Events);

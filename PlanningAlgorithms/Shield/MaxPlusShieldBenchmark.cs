@@ -410,7 +410,7 @@ public static class MaxPlusShieldBenchmark
                     WaitFallbacks = waits.Sum()
                 };
 
-                if (!isBaseline && unshieldedMks is not null)
+                if (!isBaseline && unshieldedMks is not null && row.Blocks == 0)
                 {
                     var diffs = new double[nSeeds];
                     for (int i = 0; i < nSeeds; i++)
@@ -435,7 +435,7 @@ public static class MaxPlusShieldBenchmark
 
     private static void ApplyHolmBonferroni(List<McRowResult> rows)
     {
-        var nonBase = rows.Where(r => !r.IsBaseline).ToList();
+        var nonBase = rows.Where(r => !r.IsBaseline && r.Blocks == 0).ToList();
         static void Adjust(List<McRowResult> list, Func<McRowResult, double> getP, Action<McRowResult, double> setAdj)
         {
             var ordered = list.OrderBy(getP).ToList();
@@ -460,16 +460,20 @@ public static class MaxPlusShieldBenchmark
         output.WriteLine("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
         foreach (var r in rows)
         {
-            string diffStr = r.IsBaseline ? "baseline" : (r.Blocks > 0
+            bool inc = r.Blocks > 0;
+            string mkStr = inc ? "INCOMPLETE" : string.Create(CultureInfo.InvariantCulture, $"{r.Mean:F2} +- {r.Sd:F2}");
+            string esStr = inc ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.Es95:F2}");
+            string tpStr = inc ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.Throughput:F5}");
+            string diffStr = r.IsBaseline ? "baseline" : (inc
                 ? string.Create(CultureInfo.InvariantCulture, $"INCOMPLETE ({r.Blocks} strict aborts)")
                 : string.Create(CultureInfo.InvariantCulture,
                     $"{r.DiffMean:+0.00;-0.00;0.00} [{r.DiffMean - r.DiffHalfCi:+0.00;-0.00;0.00}, {r.DiffMean + r.DiffHalfCi:+0.00;-0.00;0.00}]"));
-            string wtlStr = r.IsBaseline ? "-" : $"{r.Wins}/{r.Ties}/{r.Losses}";
-            string pT = r.IsBaseline ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.TP:F4} ({r.HolmTP:F4})");
-            string pSign = r.IsBaseline ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.SignP:F4} ({r.HolmSignP:F4})");
-            string pWilc = r.IsBaseline ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.WilcoxonP:F4} ({r.HolmWilcP:F4})");
+            string wtlStr = (r.IsBaseline || inc) ? "-" : $"{r.Wins}/{r.Ties}/{r.Losses}";
+            string pT = (r.IsBaseline || inc) ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.TP:F4} ({r.HolmTP:F4})");
+            string pSign = (r.IsBaseline || inc) ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.SignP:F4} ({r.HolmSignP:F4})");
+            string pWilc = (r.IsBaseline || inc) ? "-" : string.Create(CultureInfo.InvariantCulture, $"{r.WilcoxonP:F4} ({r.HolmWilcP:F4})");
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                $"| {r.Policy} | {r.ShieldConfig} | {r.Mean:F2} +- {r.Sd:F2} | {r.Es95:F2} | {r.Throughput:F5} | {100.0 * r.IntervRate:F2}% | {100.0 * r.ViolRate:F2}% | {r.Blocks}/{r.WaitFallbacks}/{r.ForcedBypasses} | {diffStr} | {wtlStr} | {pT} | {pSign} | {pWilc} |"));
+                $"| {r.Policy} | {r.ShieldConfig} | {mkStr} | {esStr} | {tpStr} | {100.0 * r.IntervRate:F2}% | {100.0 * r.ViolRate:F2}% | {r.Blocks}/{r.WaitFallbacks}/{r.ForcedBypasses} | {diffStr} | {wtlStr} | {pT} | {pSign} | {pWilc} |"));
         }
         output.WriteLine();
     }
@@ -550,9 +554,11 @@ public static class MaxPlusShieldBenchmark
                     var (seq, mk) = run(10, 1000, null, new Random(42), ov, sh, met, passive);
                     if (cfgLabel == shields[0].Label) uMk = mk;
                     int blk = seq.Completed ? 0 : 1;
-                    string dStr = passive ? "baseline" : string.Create(CultureInfo.InvariantCulture, $"{mk - uMk:+0.00;-0.00;0.00}");
+                    string mkStrC1 = seq.Completed ? string.Create(CultureInfo.InvariantCulture, $"{mk:F2}") : "INCOMPLETE";
+                    string tpStrC1 = seq.Completed ? string.Create(CultureInfo.InvariantCulture, $"{10.0 / mk:F5}") : "-";
+                    string dStr = !seq.Completed ? "INCOMPLETE (strict abort)" : (passive ? "baseline" : string.Create(CultureInfo.InvariantCulture, $"{mk - uMk:+0.00;-0.00;0.00}"));
                     output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                        $"| {sName} | {pName} | {cfgLabel} | {mk:F2} | {10.0 / mk:F5} | {100.0 * met.InterventionRate:F2}% | {100.0 * met.ViolationRate:F2}% | {blk}/{met.NoProgressRejections}/{met.ForcedBypasses} | {dStr} |"));
+                        $"| {sName} | {pName} | {cfgLabel} | {mkStrC1} | {tpStrC1} | {100.0 * met.InterventionRate:F2}% | {100.0 * met.ViolationRate:F2}% | {blk}/{met.NoProgressRejections}/{met.ForcedBypasses} | {dStr} |"));
                     csv.WriteLine(string.Join(",",
                         CsvEscape(sName), "Det", CsvEscape(cfgLabel), CsvEscape(pName), "42",
                         mk.ToString("F6", CultureInfo.InvariantCulture),
@@ -648,8 +654,11 @@ public static class MaxPlusShieldBenchmark
                         wtlStr = $"{w}/{t}/{l}";
                         pStr = string.Create(CultureInfo.InvariantCulture, $"{TwoSidedSignTestP(w, l):F4}");
                     }
+                    bool c2Inc = comp.Any(c => !c);
+                    string c2Mk = c2Inc ? "INCOMPLETE" : string.Create(CultureInfo.InvariantCulture, $"{mean:F2} +- {sd:F2}");
+                    string c2Es = c2Inc ? "-" : string.Create(CultureInfo.InvariantCulture, $"{es95:F2}");
                     output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                        $"| {sName} | {pName} | {cfgLabel} | {mean:F2} +- {sd:F2} | {es95:F2} | {100.0 * intervs.Average():F2}% | {100.0 * viols.Average():F2}% | {comp.Count(c => !c)}/{noProgs.Sum()}/{byps.Sum()} | {diffStr} | {wtlStr} | {pStr} |"));
+                        $"| {sName} | {pName} | {cfgLabel} | {c2Mk} | {c2Es} | {100.0 * intervs.Average():F2}% | {100.0 * viols.Average():F2}% | {comp.Count(c => !c)}/{noProgs.Sum()}/{byps.Sum()} | {diffStr} | {wtlStr} | {pStr} |"));
                 }
             }
         }
@@ -1000,8 +1009,10 @@ public static class MaxPlusShieldBenchmark
                     pSign = string.Create(CultureInfo.InvariantCulture, $"{TwoSidedSignTestP(w, l):F4}");
                     pWilc = string.Create(CultureInfo.InvariantCulture, $"{TwoSidedWilcoxonSignedRankP(diffs):F4}");
                 }
+                string b2Mk = blk > 0 ? "INCOMPLETE" : string.Create(CultureInfo.InvariantCulture, $"{mean:F2} +- {sd:F2}");
+                string b2Es = blk > 0 ? "-" : string.Create(CultureInfo.InvariantCulture, $"{es95:F2}");
                 output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                    $"| {tr} | {ev} | {mean:F2} +- {sd:F2} | {es95:F2} | {100.0 * vRate:F2}% | {blk} | {diffStr} | {wtlStr} | {pSign} | {pWilc} |"));
+                    $"| {tr} | {ev} | {b2Mk} | {b2Es} | {100.0 * vRate:F2}% | {blk} | {diffStr} | {wtlStr} | {pSign} | {pWilc} |"));
             }
         }
         output.WriteLine();
